@@ -1174,6 +1174,8 @@ def _build_state(save: dict, game_id: str, *, expose_player_id: bool = False,
                     "happiness": int(inc.get("happiness", 0)),
                 }
                 # Native engine also returns exact policy timing + strategic resources.
+                if "prophetFaithCost" in inc:
+                    civ_stats[name]["prophetFaithCost"] = int(inc["prophetFaithCost"])
                 if "policyTurns" in inc:
                     civ_stats[name]["policyTurns"] = int(inc["policyTurns"])
                 if "resources" in inc:

@@ -103,6 +103,7 @@ public class StatDaemon {
                   .append("\"culture\":").append(Math.round(s.getCulture())).append(",")
                   .append("\"faith\":").append(Math.round(s.getFaith())).append(",")
                   .append("\"happiness\":").append(civ.getHappiness()).append(",")
+                  .append("\"prophetFaithCost\":").append(civ.getReligionManager().faithForNextGreatProphet()).append(",")
                   .append("\"policyTurns\":").append(policyTurns(civ, s.getCulture())).append(",");
 
                 // Net available strategic resources (produced - consumed + traded).
