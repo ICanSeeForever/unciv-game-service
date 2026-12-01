@@ -64,8 +64,11 @@ _CITY_STATE_MARKERS = (
 )
 
 
-def _count_military_deaths(archives: list[Path], until_turn: int | None) -> dict[str, int]:
-    """Пройти по бэкапам и посчитать потери боевых юнитов по владельцу.
+def _count_military_deaths(
+    archives: list[Path],
+    until_turn: int | None,
+) -> tuple[dict[str, int], dict[str, dict[str, int]]]:
+    """Потери боевых юнитов: итог по владельцу и разбивка по имени юнита.
 
     Все города-государства сворачиваются в один псевдо-владелец ``cs`` — как в
     старом civ_bot (core рендерит его как «Города-государства»). Варвары не
@@ -80,6 +83,7 @@ def _count_military_deaths(archives: list[Path], until_turn: int | None) -> dict
     сворачивание не выполняется (fallback: показываем всех как есть).
     """
     totals: dict[str, int] = {}
+    by_unit: dict[str, dict[str, int]] = {}
     prev_units: list[dict] = []
     majors: set[str] = set()
 
@@ -104,7 +108,11 @@ def _count_military_deaths(archives: list[Path], until_turn: int | None) -> dict
         for tile in tiles:
             u = tile.get("militaryUnit")
             if u:
-                curr_units.append({"id": u["id"], "owner": u["owner"]})
+                curr_units.append({
+                    "id": u["id"],
+                    "owner": u["owner"],
+                    "name": str(u.get("name") or "").strip() or "?",
+                })
                 curr_ids.append(u["id"])
 
         id_set = set(curr_ids)
@@ -112,20 +120,28 @@ def _count_military_deaths(archives: list[Path], until_turn: int | None) -> dict
             if unit["id"] not in id_set:
                 owner = unit["owner"]
                 totals[owner] = totals.get(owner, 0) + 1
+                unit_name = unit.get("name") or "?"
+                names = by_unit.setdefault(owner, {})
+                names[unit_name] = names.get(unit_name, 0) + 1
 
         prev_units = curr_units
         if until_turn is not None and current_turn is not None and current_turn >= until_turn:
             break
 
     # Свернуть всех не-мажоров (кроме варваров) в единый ключ ``cs``.
+    # Разбивка по имени юнита сворачивается тем же ключом, что и итог.
     if majors:
         folded: dict[str, int] = {}
+        folded_units: dict[str, dict[str, int]] = {}
         for owner, count in totals.items():
             key = owner if (owner == "Barbarians" or owner in majors) else "cs"
             folded[key] = folded.get(key, 0) + count
-        return folded
+            dest = folded_units.setdefault(key, {})
+            for unit_name, n in (by_unit.get(owner) or {}).items():
+                dest[unit_name] = dest.get(unit_name, 0) + n
+        return folded, folded_units
 
-    return totals
+    return totals, by_unit
 
 
 @router.get("", summary="Список игровых папок с бэкапами")
@@ -168,8 +184,10 @@ async def backup_deaths(
     )
 
     loop = asyncio.get_event_loop()
-    deaths = await loop.run_in_executor(None, _count_military_deaths, archives, turn)
-    return {"game": folder, "deaths": deaths}
+    deaths, unit_deaths = await loop.run_in_executor(
+        None, _count_military_deaths, archives, turn,
+    )
+    return {"game": folder, "deaths": deaths, "unit_deaths": unit_deaths}
 
 
 @router.get("/{folder}/great-people", summary="Великие люди по бэкапам (без Пророка)")
