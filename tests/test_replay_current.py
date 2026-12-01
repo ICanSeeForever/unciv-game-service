@@ -75,7 +75,8 @@ def test_current_state_uses_remote(game, monkeypatch):
     monkeypatch.setattr(s, '_civ_player_ids_from_backup', lambda _: {})
     request = Request({'type':'http','headers':[(b'x-allow-active',b'1')]})
     result = asyncio.run(s.game_state(folder.name, request, turn='current', snap=None, rfile=None))
-    assert result == {'turn':7, 'savedAt':None}
+    assert result['turn'] == 7 and result['savedAt'] is None
+    assert len(result['snapshotId']) == 64
     fetch.assert_awaited_once_with(UUID, host=HOST)
 
 

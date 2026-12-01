@@ -17,6 +17,7 @@ from fastapi import APIRouter, Body, HTTPException, Query
 from app.config import settings
 from app.game.fetcher import get_save_dict
 from app.game.native_stats import compute_income_native
+from app.services.replay_artifacts import native_lane
 from app.game.parser import encode_save
 from app.routers.spectator import (
     _backup_folder, _demographics_by_civ, _has_live_save, _player_civs,
@@ -286,7 +287,7 @@ async def score(
     save = await get_save_dict(uuid, host)
     # только нации-игроки (люди), как в списке на карточке — без городов-государств
     roster = _roster(save)
-    income = compute_income_native(encode_save(save)) or {}
+    income = await native_lane.run(lambda: compute_income_native(encode_save(save))) or {}
     return {"name": name, "scores": _visible_scores(save, roster, income)}
 
 
@@ -343,7 +344,7 @@ async def stats(
     # FFA, ужатый выбыванием до двух, всё равно остаётся FFA и закрыт.
     if len(human) != 2:
         return {"name": name, "players": []}
-    income = compute_income_native(encode_save(save)) or {}
+    income = await native_lane.run(lambda: compute_income_native(encode_save(save))) or {}
     demo_by_civ = _demographics_by_civ(save)
 
     # ── Данные окна «Политика» (сырьё; классификация чудес/ветвей/лидера — на

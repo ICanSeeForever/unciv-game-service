@@ -2,6 +2,7 @@
 import base64
 import gzip
 import json
+import hashlib
 
 
 def decode_save(raw: str) -> dict:
@@ -13,8 +14,8 @@ def decode_save(raw: str) -> dict:
 
 def encode_save(game_dict: dict) -> str:
     """Encode a Python dict back into a raw Unciv save string."""
-    raw = json.dumps(game_dict, ensure_ascii=False)
-    compressed = gzip.compress(raw.encode("utf-8"))
+    raw = json.dumps(game_dict, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    compressed = gzip.compress(raw.encode("utf-8"), mtime=0)
     return base64.b64encode(compressed).decode("ascii")
 
 
@@ -63,3 +64,9 @@ def regenerate_preview(save_text: str, fallback: str | None = None) -> str | Non
         return encode_save(build_preview_from_save(decode_save(save_text)))
     except Exception:  # noqa: BLE001 — битый сейв не должен ронять restore
         return fallback
+
+
+def save_identity(save: dict) -> str:
+    """Content identity, independent of gzip header and dictionary insertion order."""
+    return hashlib.sha256(json.dumps(save, ensure_ascii=False, sort_keys=True,
+                                     separators=(",", ":")).encode()).hexdigest()

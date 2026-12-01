@@ -5,22 +5,27 @@ frontend is public and renders exactly this data, so we expose a denormalized,
 read-only projection of the save instead of shipping the game-service API key
 to the web tier. Games are addressed by unguessable UUIDs.
 """
-import functools
 from httpx import HTTPStatusError, RequestError
 import json
+import copy
+import hashlib
+import functools
+import asyncio
+import time
 import os
 import re
 import tarfile
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from app.config import settings
 from app.game.fetcher import get_save_dict, make_single_player
-from app.game.parser import decode_save, encode_save
+from app.game.parser import decode_save, encode_save, save_identity
 from app.game.native_stats import compute_income_native
+from app.services.replay_artifacts import artifacts, io_lane, native_lane, engine_revision, file_digest, SCHEMA, Busy
 
 router = APIRouter(prefix="/games", tags=["spectator"])
 
@@ -60,15 +65,15 @@ async def _replay_export_save(source: ReplayExportSource) -> dict:
     folder = _backup_folder(source.name)
     # Match game_state's precedence, including duplicate turn numbers after restarts.
     if source.rfile:
-        return _extract_rotate_save(_rotate_folder(source.name), source.rfile)
+        return await io_lane.run(_extract_rotate_save, _rotate_folder(source.name), source.rfile)
     if source.turn == "current":
         save, _, _ = await _load_current(folder)
         return save
     if source.snap is not None:
-        return _extract_backup_save_by_idx(folder, source.snap)
+        return await io_lane.run(_extract_backup_save_by_idx, folder, source.snap)
     if not source.turn.isdigit():
         raise HTTPException(status_code=400, detail="Invalid turn")
-    return _extract_backup_save(folder, int(source.turn))
+    return await io_lane.run(_extract_backup_save, folder, int(source.turn))
 
 
 @exports.post("/{kind}", summary="Replay files for the admin-only core endpoint")
@@ -123,13 +128,22 @@ def _turns_of(folder: Path) -> list[int]:
     return sorted(turns)
 
 
+@functools.lru_cache(maxsize=512)
+def _archive_snapshot_id(path: str, content_digest: str) -> str:
+    return save_identity(_decode_archive(Path(path)))
+
+
+def _snapshot_id(path: Path) -> str:
+    return _archive_snapshot_id(str(path), file_digest(path))
+
+
 def _snapshots_of(folder: Path) -> list[dict]:
     """Every backup snapshot in CHRONOLOGICAL (mtime) order — NOT deduped by turn.
 
     После рестарта карта пересоздаётся и номера ходов сбрасываются, поэтому один
     и тот же номер может встречаться несколько раз (старая и новая карта). Здесь
     отдаём полную последовательность как она была во времени: каждому снапшоту —
-    стабильный ``idx`` (позиция в mtime-порядке), номер хода, нация и метка."""
+    legacy ``idx`` (изменяемая позиция в mtime-порядке), номер хода, нация и метка."""
     out: list[dict] = []
     for idx, p in enumerate(_archives(folder)):
         parts = p.name[:-len(".tar.gz")].split("_") if p.name.endswith(".tar.gz") \
@@ -139,7 +153,7 @@ def _snapshots_of(folder: Path) -> list[dict]:
             continue
         nation = parts[1] if len(parts) > 1 else ""
         ts = "_".join(parts[2:]) if len(parts) > 2 else ""
-        out.append({"idx": idx, "turn": int(head), "nation": nation, "ts": ts})
+        out.append({"idx": idx, "turn": int(head), "nation": nation, "ts": ts, "snapshotId": _snapshot_id(p)})
     return out
 
 
@@ -156,9 +170,8 @@ def _snapshot_key(turn: int, nation: str) -> tuple[int, str]:
 
 
 def _merged_snapshots(folder: Path, rot: Path) -> list[dict]:
-    """Снапшоты бэкапа + ротации в общей хронологии (mtime). Если в ротации есть
-    файл с тем же ходом и нацией, что и в основном бэкапе, — берём ротацию, а
-    основной снапшот выкидываем. Записи ротации адресуются именем файла
+    """Снапшоты бэкапа + ротации в общей хронологии (mtime). Только одинаковое
+    содержимое дедуплицируется; одинаковый ход/нация другой ветки сохраняется. Записи ротации адресуются именем файла
     (``rfile``): ротация крутится, позиционный idx у неё нестабилен."""
     rot_items: list[tuple[float, dict]] = []
     for p in _archives(rot):
@@ -171,12 +184,13 @@ def _merged_snapshots(folder: Path, rot: Path) -> list[dict]:
             "ts": "_".join(parts[2:]) if len(parts) > 2 else "",
             "src": "rotate",
             "rfile": p.name,
+            "snapshotId": _snapshot_id(p),
         }))
-    rot_keys = {_snapshot_key(s["turn"], s["nation"]) for _, s in rot_items}
+    rot_keys = {s["snapshotId"] for _, s in rot_items}
     archives = _archives(folder)
     main_items: list[tuple[float, dict]] = []
     for s in _snapshots_of(folder):
-        if _snapshot_key(s["turn"], s["nation"]) in rot_keys:
+        if s["snapshotId"] in rot_keys:
             continue
         main_items.append((archives[s["idx"]].stat().st_mtime, {**s, "src": "backup"}))
     merged = main_items + rot_items
@@ -278,7 +292,13 @@ def _current_source(folder: Path) -> tuple[str | None, str | None]:
 
 
 async def _load_current(folder: Path) -> tuple[dict, str, Path | None]:
-    uuid, host = _current_source(folder)
+    if _session_statuses().get(folder.name) in _ENDED_STATUSES:
+        paths = await io_lane.run(_archives, folder)
+        if not paths:
+            raise HTTPException(status_code=404, detail="No archived snapshot")
+        save = await io_lane.run(_decode_archive, paths[-1])
+        return save, str(save.get("gameId") or folder.name), paths[-1]
+    uuid, host = await io_lane.run(_current_source, folder)
     if not uuid:
         raise HTTPException(status_code=404, detail="No live save for this game")
     try:
@@ -757,10 +777,10 @@ def _civ_economy(save: dict) -> dict:
         "the base ruleset and mod list so the frontend can load the matching assets."
     ),
 )
-async def spectator_state(game_id: str, request: Request):
+async def spectator_state(game_id: str, request: Request, response: Response):
     if not _GAME_ID_RE.match(game_id):
         raise HTTPException(status_code=400, detail="Invalid game_id format")
-    if game_id in _blocked_uuids():
+    if game_id in await io_lane.run(_blocked_uuids):
         raise HTTPException(status_code=403, detail="Game is not finished")
     try:
         save = await get_save_dict(game_id)
@@ -779,7 +799,14 @@ async def spectator_state(game_id: str, request: Request):
     # playerId отдаём ТОЛЬКО по доверенному внутреннему заголовку от core (тот
     # резолвит по нему сайт-ник и вырезает playerId). Публично userid не палим.
     expose = request.headers.get("X-Resolve-Nicks") == "1"
-    return _build_state(save, game_id, expose_player_id=expose)
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        state = await _artifact_state(save, game_id, expose=expose)
+        payload = await io_lane.run(json.dumps, state, ensure_ascii=False, separators=(",", ":"))
+        return Response(payload, media_type="application/json",
+                        headers={"Cache-Control": "private, no-store"})
+    except (Busy, asyncio.TimeoutError):
+        raise HTTPException(status_code=503, detail="Replay preparation busy")
 
 
 def _civ_player_ids_from_backup(folder: Path) -> dict:
@@ -979,7 +1006,6 @@ def _politics(save: dict) -> dict:
     return out
 
 
-@functools.lru_cache(maxsize=1)
 def _engine_iron_speeds() -> tuple:
     """Валидные скорости из RekMOD Speeds.json движка + последняя Multiplayer-iron.
 
@@ -987,7 +1013,10 @@ def _engine_iron_speeds() -> tuple:
     Файл — нестрогий Unciv-JSON (комменты/висячие запятые), парсим регуляркой."""
     try:
         from app.game import native_stats as _ns
-        p = _ns._SRC_DIR / "mods" / "RekMOD iron" / "jsons" / "Speeds.json"
+        live = _ns._live_mod_dir("RekMOD iron")
+        installed = _ns._ENGINE_DIR / "mods" / "RekMOD iron"
+        mod = live or (installed if installed.exists() else _ns._SRC_DIR / "mods" / "RekMOD iron")
+        p = mod / "jsons" / "Speeds.json"
         names = re.findall(r'"name"\s*:\s*"([^"]+)"',
                            p.read_text(encoding="utf-8-sig"))
     except Exception:
@@ -1006,6 +1035,9 @@ def _remap_speed_for_engine(save: dict) -> None:
     последнюю доступную Multiplayer-iron. На отдаваемые клиенту поля не влияет."""
     gp = save.get("gameParameters")
     if not isinstance(gp, dict):
+        return
+    # Classic and builtins inherit standard speeds; never map them to iron.
+    if gp.get("baseRuleset") != "RekMOD iron" and "RekMOD iron" not in (gp.get("mods") or []):
         return
     speed = gp.get("speed")
     if not speed:
@@ -1070,7 +1102,8 @@ def _demographics_by_civ(save: dict) -> dict[str, dict[str, int]]:
 
 
 def _build_state(save: dict, game_id: str, *, expose_player_id: bool = False,
-                 pid_fallback: dict | None = None) -> dict:
+                 pid_fallback: dict | None = None, include_native: bool = True,
+                 personalize: bool = True) -> dict:
     """Denormalize a decoded save into the viewer's spectator-state shape.
 
     ``expose_player_id`` — добавить ``playerId`` (скрытый игровой userid) на каждую
@@ -1082,10 +1115,13 @@ def _build_state(save: dict, game_id: str, *, expose_player_id: bool = False,
     # (ruleset.speeds[speed]!!), и вся стата/защита пропадает. Как команда spectate
     # (она ставит игре валидную скорость), ремапим недоступную скорость на ближайшую
     # валидную ТОЛЬКО для входа движка (на отдаваемые данные не влияет).
-    _remap_speed_for_engine(save)
+    save = copy.deepcopy(save)
+    native_save = copy.deepcopy(save)
+    if include_native:
+        _remap_speed_for_engine(native_save)
     # Encode the ORIGINAL save for the native engine (it reads/migrates its own boxed
     # format), then normalise boxed primitives in place for the Python denormalizers.
-    daemon_save_str = encode_save(save)
+    daemon_save_str = encode_save(native_save) if include_native else None
     _unbox_save(save)
     tile_map = save.get("tileMap") or {}
     map_params = tile_map.get("mapParameters") or {}
@@ -1135,7 +1171,7 @@ def _build_state(save: dict, game_id: str, *, expose_player_id: bool = False,
     # Telegram nick per nation (save playerId -> core-service user card), if known.
     # + playerId (только при expose_player_id) — core-гейт резолвит по нему сайт-ник
     # и обрезку по роли зрителя, затем вырезает playerId.
-    id_to_name = _player_id_to_name()
+    id_to_name = _player_id_to_name() if personalize else {}
     for civ in save.get("civilizations") or []:
         name = civ.get("civName")
         # В живом сейве playerId у текущего игрока иногда отсутствует — фолбэк из
@@ -1145,14 +1181,14 @@ def _build_state(save: dict, game_id: str, *, expose_player_id: bool = False,
             continue
         if id_to_name.get(pid):
             civ_stats[name]["player"] = id_to_name[pid]
-        if expose_player_id:
+        if expose_player_id and personalize:
             civ_stats[name]["playerId"] = pid
     # Per-turn income / net happiness + policy timing, resources and per-city plate
     # numbers — all exact, from the native Unciv engine (the real game code headless).
     # If the engine is unavailable these fields are simply absent (no approximation).
     try:
         try:
-            income = compute_income_native(daemon_save_str)
+            income = compute_income_native(daemon_save_str) if include_native else None
         except Exception:
             income = None
         # {(owner, "x,y"): {growth, starve, production, strength}} from the native
@@ -1231,10 +1267,11 @@ def _build_state(save: dict, game_id: str, *, expose_player_id: bool = False,
         for unit in units:
             if (unit.get("owner"), f"{unit.get('x')},{unit.get('y')}") in embarked:
                 unit["embarked"] = True
-    except Exception:  # never let the stats engine break the state response
-        pass
+    except Exception:  # partial/invalid native overlay is not a cacheable success
+        income = None
 
     return {
+        "nativeStatus": ("ready" if income is not None else "unavailable") if include_native else "pending",
         "gameId": game_id,
         "turn": int(save.get("turns") or 0),
         "mapWidth": map_size.get("width") or 0,
@@ -1296,8 +1333,7 @@ def _spectate_allowed(name: str, request: Request) -> bool:
     return _is_spectatable(name) or request.headers.get("X-Allow-Active") == "1"
 
 
-@browser.get("/games/{name}", summary="Turn list + live-save availability for a game")
-async def game_detail(
+def _game_detail(
     name: str,
     request: Request,
     rotate: bool = Query(False, description="Подмешать снапшоты из ротации "
@@ -1308,51 +1344,117 @@ async def game_detail(
     folder = _backup_folder(name)
     uuid, host = _current_source(folder)
     rot = _rotate_folder(name) if rotate else None
+    snapshots = _merged_snapshots(folder, rot) if rot else _snapshots_of(folder)
     return {
+        "manifestRevision": hashlib.sha256(json.dumps(snapshots, sort_keys=True).encode()).hexdigest(),
         "name": name,
         "turns": _turns_of(folder),          # legacy: уникальные номера ходов
         # полная хронология (с рестартами); с rotate — вместе с ротацией
-        "snapshots": _merged_snapshots(folder, rot) if rot else _snapshots_of(folder),
+        "snapshots": snapshots,
         "currentGameId": uuid,
         "hasCurrent": bool(uuid and (host or _has_live_save(uuid))),
         "hasRotate": _rotate_folder(name) is not None,
     }
 
 
-@browser.get("/games/{name}/state", summary="Spectator state for a game at a turn (or live)")
+@browser.get("/games/{name}", summary="Versioned snapshot manifest")
+async def game_detail(name: str, request: Request, rotate: bool = Query(False)):
+    try:
+        return await io_lane.run(_game_detail, name, request, rotate)
+    except Busy:
+        raise HTTPException(status_code=503, detail="Replay preparation busy")
+
+
+async def _artifact_state(save, game_id, *, part="full", snapshot_id=None,
+                          expose=False, fallback=None):
+    digest = await io_lane.run(save_identity, save)
+    if snapshot_id and snapshot_id != digest:
+        raise HTTPException(status_code=409, detail="Snapshot changed; reload scene")
+    revision = await io_lane.run(engine_revision) if part == "full" else SCHEMA
+    def build():
+        result = _build_state(save, "", include_native=part == "full", personalize=False)
+        result.update(snapshotId=digest, artifactRevision=revision)
+        # A first preparation may install a ruleset. Never persist under its old
+        # fingerprint; the next request will retry against the installed revision.
+        if part == "full" and engine_revision() != revision:
+            result["nativeStatus"] = "unavailable"
+        return result
+    state = await artifacts.get(f"{SCHEMA}:{digest}:{revision}:{part}", build,
+                                native_lane if part == "full" else io_lane)
+    state["gameId"] = game_id
+    def personalize():
+        names = _player_id_to_name()
+        for civ in save.get("civilizations") or []:
+            name = civ.get("civName")
+            target = state.get("civStats", {}).get(name)
+            pid = str(civ.get("playerId") or "") or (fallback or {}).get(name, "")
+            if target is not None and pid:
+                if names.get(pid):
+                    target["player"] = names[pid]
+                if expose:
+                    target["playerId"] = pid
+        return state
+    return await io_lane.run(personalize)
+
+
+@browser.get("/games/{name}/state", summary="Snapshot-bound scene or full spectator state")
 async def game_state(
-    name: str,
-    request: Request,
-    turn: str = Query(..., description='Turn number, or "current" for the live save'),
-    snap: int | None = Query(None, description="Snapshot idx (chronological, precise "
-                             "even after restarts); takes precedence over turn"),
-    rfile: str | None = Query(None, description="Имя архива в ротации (rotate/{name}); "
-                              "приоритетнее snap и turn"),
+    name: str, request: Request,
+    turn: str = Query(...), snap: int | None = Query(None),
+    rfile: str | None = Query(None),
+    part: Literal["scene", "full"] = Query("full"),
+    snapshotId: str | None = Query(None),
+    response: Response = None,
 ):
+    started = time.monotonic()
     if not _spectate_allowed(name, request):
         raise HTTPException(status_code=403, detail="Game is not finished")
+    # Plain defaults also support legacy internal Python callers/tests.
+    part = part if isinstance(part, str) else "full"
+    snapshotId = snapshotId if isinstance(snapshotId, str) else None
     folder = _backup_folder(name)
-    if rfile:
-        rot = _rotate_folder(name)
-        save = _extract_rotate_save(rot, rfile)
-        return _with_saved_at(_build_state(save, f"{name}~{rfile}", expose_player_id=True),
-                              rot / rfile)
-    if turn == "current":
-        save, uuid, path = await _load_current(folder)
-        return _with_saved_at(
-            _build_state(save, uuid, expose_player_id=True,
-                         pid_fallback=_civ_player_ids_from_backup(folder)), path)
-    # Точная адресация по snap-idx (различает одинаковые номера ходов после
-    # рестарта); при отсутствии — легаси-путь по номеру хода.
-    if snap is not None:
-        save = _extract_backup_save_by_idx(folder, snap)
-        return _with_saved_at(_build_state(save, f"{name}#{snap}", expose_player_id=True),
-                              _archives(folder)[snap])
-    if not turn.isdigit():
-        raise HTTPException(status_code=400, detail="turn must be a number or 'current'")
-    save = _extract_backup_save(folder, int(turn))
-    archive = next((p for p in _archives(folder) if p.name.split("_", 1)[0] == turn), None)
-    return _with_saved_at(_build_state(save, f"{name}@{turn}", expose_player_id=True), archive)
+    fallback = None
+    try:
+        if rfile:
+            rot = _rotate_folder(name)
+            save = await io_lane.run(_extract_rotate_save, rot, rfile)
+            path, gid = rot / rfile, f"{name}~{rfile}"
+        elif turn == "current":
+            # Completed archives do not need an external host to render Current.
+            if _session_statuses().get(name) in _ENDED_STATUSES:
+                paths = await io_lane.run(_archives, folder)
+                if not paths:
+                    raise HTTPException(status_code=404, detail="No archived snapshot")
+                path = paths[-1]
+                save = await io_lane.run(_decode_archive, path)
+                gid = str(save.get("gameId") or name)
+            else:
+                save, gid, path = await _load_current(folder)
+                fallback = await io_lane.run(_civ_player_ids_from_backup, folder)
+        elif snap is not None:
+            save = await io_lane.run(_extract_backup_save_by_idx, folder, snap)
+            path = (await io_lane.run(_archives, folder))[snap]
+            gid = f"{name}#{snap}"
+        else:
+            if not turn.isdigit():
+                raise HTTPException(status_code=400, detail="turn must be a number or 'current'")
+            save = await io_lane.run(_extract_backup_save, folder, int(turn))
+            path = next((p for p in await io_lane.run(_archives, folder)
+                         if p.name.split("_", 1)[0] == turn), None)
+            gid = f"{name}@{turn}"
+        state = await _artifact_state(save, gid, part=part, snapshot_id=snapshotId,
+                                      expose=True, fallback=fallback)
+    except (Busy, asyncio.TimeoutError):
+        raise HTTPException(status_code=503, detail="Replay preparation busy", headers={"Retry-After": "2"})
+    if response is not None:
+        response.headers["Cache-Control"] = "private, no-store"
+        response.headers["Server-Timing"] = f'replay;dur={(time.monotonic() - started) * 1000:.1f}'
+    state = _with_saved_at(state, path)
+    if response is not None:
+        payload = await io_lane.run(json.dumps, state, ensure_ascii=False, separators=(",", ":"))
+        return Response(payload, media_type="application/json",
+                        headers={k: v for k, v in response.headers.items() if k != "content-length"})
+    return state
 
 
 @browser.get("/games/{name}/deaths", summary="Боевые потери до выбранного шага реплея")
@@ -1374,7 +1476,7 @@ async def game_deaths(
     last_frame = None
     if rfile:
         rot = _rotate_folder(name)
-        _extract_rotate_save(rot, rfile)  # валидация имени/наличия (404/400)
+        await io_lane.run(_extract_rotate_save, rot, rfile)  # валидация имени/наличия (404/400)
         sel = rot / rfile
         cutoff = sel.stat().st_mtime
         base = [p for p in archives if p.stat().st_mtime < cutoff]
@@ -1404,7 +1506,63 @@ async def game_deaths(
             fr.append(last_frame)
         return dt.compute(fr)
 
-    return await asyncio.get_running_loop().run_in_executor(None, _frames)
+    return await io_lane.run(_frames)
+
+
+@browser.get("/games/{name}/accumulated", summary="Raw accumulated ranking history through a replay step")
+async def game_accumulated(
+    name: str,
+    request: Request,
+    turn: str = Query(..., description='Turn number or "current"'),
+    snap: int | None = Query(None),
+    rfile: str | None = Query(None),
+):
+    """Uses the same spectator authorization and selection precedence as /state.
+
+    Both main and rotation archives establish eligibility; unlike the UI's merged
+    snapshot listing, do not deduplicate turn/nation across resets. No player IDs
+    or nicknames are emitted, so the core's ordinary gated proxy is sufficient.
+    """
+    import asyncio
+    from app.services import accumulated_timeline as at
+    if not _spectate_allowed(name, request):
+        raise HTTPException(status_code=403, detail="Game is not finished")
+    folder = _backup_folder(name)
+    archives = _archives(folder)
+    rot = _rotate_folder(name)
+    all_archives = archives + (_archives(rot) if rot else [])
+    last_frame = None
+    if rfile:
+        await io_lane.run(_extract_rotate_save, rot, rfile)  # same path/name validation as /state
+        selected = rot / rfile
+    elif turn == "current":
+        save, _, _ = await _load_current(folder)
+        last_frame = at.frame_from_save(save)
+        selected = None
+    elif snap is not None:
+        if snap < 0 or snap >= len(archives):
+            raise HTTPException(status_code=404, detail=f"No snapshot #{snap}")
+        selected = archives[snap]
+    else:
+        if not turn.isdigit():
+            raise HTTPException(status_code=400, detail="turn must be a number or 'current'")
+        selected = next((p for p in archives if p.name.split("_", 1)[0] == turn), None)
+        if selected is None:
+            raise HTTPException(status_code=404, detail=f"No backup for turn {turn}")
+    if selected is not None:
+        cutoff = selected.stat().st_mtime_ns
+        all_archives = [p for p in all_archives if p.stat().st_mtime_ns < cutoff]
+    all_archives.sort(key=lambda p: p.stat().st_mtime_ns)
+    if selected is not None:
+        all_archives.append(selected)
+
+    def calculate():
+        frames = [at.archive_frame(p) for p in all_archives]
+        if last_frame is not None:
+            frames.append(last_frame)
+        return at.compute(frames)
+
+    return await io_lane.run(calculate)
 
 
 def _with_saved_at(state: dict, path: Path | None) -> dict:

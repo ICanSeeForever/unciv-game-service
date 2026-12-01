@@ -24,6 +24,9 @@ Any failure returns None so the caller can fall back to the pure-Python engine.
 from __future__ import annotations
 
 import hashlib
+import gzip
+import time
+from collections import OrderedDict
 import json
 import logging
 import queue
@@ -47,39 +50,39 @@ _ready: bool | None = None  # None = not yet attempted
 _jar_sig: tuple | None = None  # (mtime, size) of the jar the engine was built against
 
 # --- Live-mod sync -----------------------------------------------------------
-# The stat engine's base-ruleset mod ("RekMOD iron") must stay in lockstep with the
-# mod that REAL games actually run on, or the engine won't know newer game speeds
-# (e.g. a save on Multiplayer-iron-4.6.5) and income comes back empty ("счёт
-# недоступен"). Real games clone the mod fresh from GitHub into {jar_dir}/mods/ on
-# every start (launchers.local.clone_mod), so that directory is the live source of
-# truth — always current for whatever version is live. We build the engine from it
-# when present (falling back to the bundled copy baked into the image), and rebuild
-# whenever the live mod's Speeds.json content changes — mirroring the jar-swap
-# rebuild. Future version bumps flow in with zero manual Speeds.json syncing.
+# Both rulesets follow the fresh clones used for game creation. Classic inherits
+# builtin speeds and need not have Speeds.json. Hash every rules table so changes
+# to nations, resources, policies etc. also restart the resident ruleset cache.
 _MOD_NAME = "RekMOD iron"
-_LIVE_MODS_DIR = Path(_JAR).parent / "mods"   # where clone_mod drops the live mod
-_mod_sig: str | None = None  # content sig of the LIVE mod the engine was built against
+_MOD_NAMES = (_MOD_NAME, "RekMOD")
+_LIVE_MODS_DIR = Path(_JAR).parent / "mods"
+_mod_sig: dict[str, str] = {}
 
 
-def _live_mod_dir() -> Path | None:
-    """Live cloned mod dir if present and usable (has jsons/Speeds.json), else None.
-    Absent during the brief clone window and after a builtin-ruleset (G&K) game wiped
-    mods — callers must treat None as 'keep whatever we already have'."""
-    d = _LIVE_MODS_DIR / _MOD_NAME
-    return d if (d / "jsons" / "Speeds.json").exists() else None
+def _live_mod_dir(name: str = _MOD_NAME) -> Path | None:
+    d = _LIVE_MODS_DIR / name
+    if (d / ".git").exists() and not (d / ".unciv-mod-ready").is_file():
+        return None  # launcher has not finished cloning/extracting inherited data
+    return d if (d / "jsons" / "Nations.json").is_file() else None
 
 
-def _live_mod_sig() -> str | None:
-    """Content signature (sha1) of the live mod's Speeds.json, or None if no live mod.
-    Content-based (not mtime) so a fresh --depth 1 re-clone of identical content does
-    NOT force a needless rebuild on every game start."""
-    d = _live_mod_dir()
-    if d is None:
-        return None
-    try:
-        return hashlib.sha1((d / "jsons" / "Speeds.json").read_bytes()).hexdigest()
-    except OSError:
-        return None
+def _live_mod_sig() -> dict[str, str]:
+    """Content signatures; missing clones never downgrade an installed ruleset."""
+    signatures = {}
+    for name in _MOD_NAMES:
+        d = _live_mod_dir(name)
+        if d is None:
+            continue
+        try:
+            digest = hashlib.sha256()
+            for path in sorted((d / "jsons").rglob("*.json")):
+                digest.update(str(path.relative_to(d)).encode())
+                digest.update(b"\0")
+                digest.update(path.read_bytes())
+            signatures[name] = digest.hexdigest()
+        except OSError:
+            pass  # clone is being replaced; retry on the next request
+    return signatures
 
 
 _MOD_REPO = "https://github.com/DeStup/RekMOD-iron.git"
@@ -112,29 +115,49 @@ def _clone_engine_mod(dest: Path) -> bool:
 
 
 def _install_engine_mod() -> None:
-    """Populate ``_ENGINE_DIR/mods`` from the live cloned mod when available, else the
-    bundled copy. Skips ``.git`` from the live --depth 1 clone."""
+    """Install live classic/iron independently, retaining the last installed copy
+    when game creation switches to another ruleset. Bundles are cold fallbacks."""
     dest_mods = _ENGINE_DIR / "mods"
-    live = _live_mod_dir()
-    if live is not None:
-        (dest_mods / _MOD_NAME).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(live, dest_mods / _MOD_NAME,
-                        dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git"))
-        logger.info("native stats: engine mod from LIVE clone %s", live)
-        return
-    # Живого клона нет (например, контейнер только что пересоздан деплоем и ни одна
-    # игра ещё не стартовала) — тянем мод с GitHub сами, иначе движок соберётся из
-    # устаревшей вшитой копии и не узнает новые скорости → «счёт недоступен».
-    if _clone_engine_mod(dest_mods / _MOD_NAME):
-        logger.info("native stats: engine mod from fresh GitHub clone")
-        return
-    mods_src = _SRC_DIR / "mods"
-    if mods_src.exists():
-        shutil.copytree(mods_src, dest_mods, dirs_exist_ok=True)
-        logger.info("native stats: engine mod from bundled copy (no live mod present)")
+    bundled_mods = _SRC_DIR / "mods"
+    names = set(_MOD_NAMES)
+    if bundled_mods.exists():
+        names.update(mod.name for mod in bundled_mods.iterdir() if mod.is_dir())
+    for name in sorted(names):
+        dest = dest_mods / name
+        live = _live_mod_dir(name)
+        if live is not None:
+            # Replace, don't merge: upstream may delete entire rules tables.
+            shutil.rmtree(dest, ignore_errors=True)
+            shutil.copytree(live, dest, ignore=shutil.ignore_patterns(".git"))
+            logger.info("native stats: engine mod from LIVE clone %s", live)
+        elif dest.exists():
+            continue
+        elif (bundled_mods / name).is_dir():
+            shutil.copytree(bundled_mods / name, dest)
+            logger.info("native stats: %s from bundled fallback", name)
 
-_cache: dict[str, dict] = {}
-_CACHE_MAX = 512
+
+def sync_live_mod_snapshots() -> None:
+    """Called after local mod installation, before another start can wipe it.
+
+    Snapshot eagerly even if no replay was requested between two game starts.
+    No network, Java compilation or fallback installation is needed here.
+    """
+    _invalidate_if_mod_changed()
+    with _prep_lock:
+        for name in _MOD_NAMES:
+            live = _live_mod_dir(name)
+            if live is None:
+                continue
+            dest = _ENGINE_DIR / "mods" / name
+            shutil.rmtree(dest, ignore_errors=True)
+            shutil.copytree(live, dest, ignore=shutil.ignore_patterns(".git"))
+
+
+_cache: OrderedDict[str, bytes] = OrderedDict()
+_CACHE_BYTES = 8 * 1024 * 1024
+_compute_lock = threading.RLock()
+_rules_revision: str | None = None
 
 # Sentinel: the engine responded but can't compute this save (bad/incompatible). The
 # caller should NOT fall back to the one-shot (it would fail the same way, slowly).
@@ -157,7 +180,8 @@ def _current_jar_sig() -> tuple | None:
     """(mtime, size) of the Unciv.jar, or None if it's missing."""
     try:
         st = Path(_JAR).stat()
-        return (int(st.st_mtime), st.st_size)
+        from app.services.replay_artifacts import file_digest
+        return (file_digest(Path(_JAR)),)
     except OSError:
         return None
 
@@ -186,47 +210,39 @@ def _invalidate_if_jar_changed() -> None:
             with _daemon_lock:
                 _kill_daemon()
             _cache.clear()
-            try:
-                shutil.rmtree(_ENGINE_DIR)
-            except OSError:
-                pass
+            # Preserve replay snapshots of variants no longer in the launcher's
+            # single-mod directory; rebuild only jar-dependent assets.
+            if _ENGINE_DIR.exists():
+                for asset in _ENGINE_DIR.iterdir():
+                    if asset.name == "mods":
+                        continue
+                    if asset.is_dir():
+                        shutil.rmtree(asset)
+                    else:
+                        asset.unlink()
             _ready = None
         _jar_sig = sig
 
 
 def _invalidate_if_mod_changed() -> None:
-    """Rebuild the engine when the LIVE cloned mod's Speeds.json content changes — a
-    newer game version (e.g. 4.6.5) adds speed entries the resident ruleset doesn't
-    know, and income for saves on that version silently comes back empty.
-
-    Only acts when a live mod is actually present: during the brief clone window or
-    after a G&K game wiped the mods dir there is no live mod, and we must keep the
-    resident daemon as-is rather than downgrade it to the stale bundled copy. When the
-    content genuinely changed we reset like the jar swap — the next call rebuilds the
-    engine (now from the fresh live mod) and reboots the daemon."""
+    """Reload changed live rulesets without losing the other installed variant."""
     global _ready, _mod_sig
     sig = _live_mod_sig()
-    if sig is None or sig == _mod_sig:
+    if not any(_mod_sig.get(name) != value for name, value in sig.items()):
         return
     with _prep_lock:
         sig = _live_mod_sig()
-        if sig is None or sig == _mod_sig:  # another thread / vanished mid-check
+        if not any(_mod_sig.get(name) != value for name, value in sig.items()):
             return
-        # Rebuild whenever an engine is already built and the live mod now differs —
-        # covers both an updated live mod AND the bundled→live upgrade (engine built
-        # from bundled while no live mod existed, _mod_sig was None, live now present).
         if _ready is not None:
-            logger.warning("native stats: live mod Speeds changed %s -> %s; rebuilding",
-                            _mod_sig, sig)
+            logger.warning("native stats: live ruleset changed; reloading engine")
             with _daemon_lock:
                 _kill_daemon()
             _cache.clear()
-            try:
-                shutil.rmtree(_ENGINE_DIR)
-            except OSError:
-                pass
+            # Keep other installed mods: the launcher only retains the last game
+            # type's clone. Wrappers and builtins are unchanged on a mod update.
             _ready = None
-        _mod_sig = sig
+        _mod_sig.update(sig)
 
 
 def _prepare() -> bool:
@@ -251,11 +267,9 @@ def _prepare() -> bool:
                     for n in z.namelist():
                         if n.startswith("jsons/") and not n.endswith("/"):
                             z.extract(n, _ENGINE_DIR)
-            # Base-ruleset mod ("RekMOD iron"): live cloned copy if present, else the
-            # bundled fallback. Remember the live mod's content sig so we rebuild when
-            # a newer game version updates it (see _invalidate_if_mod_changed).
+            # Load both replay rulesets and remember their live content signatures.
             _install_engine_mod()
-            _mod_sig = _live_mod_sig()
+            _mod_sig.update(_live_mod_sig())
             # Compile both wrappers against the exact runtime jar (needs a JDK).
             proc = subprocess.run(
                 ["javac", "-cp", str(jar), "-d", str(_ENGINE_DIR),
@@ -316,8 +330,10 @@ def _start_daemon() -> bool:
     threading.Thread(target=_reader, name="native-stats-reader", daemon=True).start()
     _daemon, _daemon_q = proc, q
     # Wait for readiness (skip Unciv's own log lines until DAEMON_READY).
+    deadline = time.monotonic() + _DAEMON_READY_TIMEOUT
     while True:
-        line = _q_get(_DAEMON_READY_TIMEOUT)
+        remaining = deadline - time.monotonic()
+        line = _q_get(remaining) if remaining > 0 else None
         if line is None:
             logger.warning("native stats: daemon did not become ready; killing")
             _kill_daemon()
@@ -352,8 +368,10 @@ def _compute_via_daemon(save_file: Path) -> dict | None:
             _kill_daemon()
             continue
         # Read until we get a result line (skip stray log lines the JVM may emit).
+        deadline = time.monotonic() + _DAEMON_CALL_TIMEOUT
         while True:
-            line = _q_get(_DAEMON_CALL_TIMEOUT)
+            remaining = deadline - time.monotonic()
+            line = _q_get(remaining) if remaining > 0 else None
             if line is None:
                 logger.warning("native stats: daemon timed out/died (attempt %s)", attempt)
                 _kill_daemon()
@@ -411,17 +429,36 @@ def prewarm() -> None:
 
 
 def compute_income_native(save_string: str) -> dict | None:
+    # Protect temporary save names and revision/cache state for non-replay callers.
+    with _compute_lock:
+        return _compute_income_native(save_string)
+
+
+def _compute_income_native(save_string: str) -> dict | None:
     """Return {civName: {gold, science, culture, faith, happiness}} via the native
     engine, or None if unavailable/failed. `save_string` is the raw Unciv save
     (base64+gzip). Cached by save hash; warm daemon first, one-shot as fallback."""
+    global _rules_revision, _ready
+    from app.services.replay_artifacts import engine_revision
     _invalidate_if_jar_changed()
     _invalidate_if_mod_changed()
+    revision = engine_revision()
+    if _rules_revision is not None and revision != _rules_revision:
+        with _prep_lock:
+            with _daemon_lock:
+                _kill_daemon()
+            _ready = None
+            _cache.clear()
     if not save_string or not _prepare():
+        _ready = None  # transient preparation failure must be retryable
         return None
-    key = hashlib.sha1(save_string.encode("utf-8")).hexdigest()
+    _rules_revision = engine_revision()
+    from app.game.parser import decode_save, save_identity
+    key = _rules_revision + save_identity(decode_save(save_string))
     cached = _cache.get(key)
     if cached is not None:
-        return cached
+        _cache.move_to_end(key)
+        return json.loads(gzip.decompress(cached))
     save_file = _ENGINE_DIR / f"_save_{key}.txt"
     try:
         save_file.write_text(save_string, encoding="utf-8")
@@ -433,9 +470,11 @@ def compute_income_native(save_string: str) -> dict | None:
             result = _compute_via_oneshot(save_file)
         if result is None:
             return None
-        if len(_cache) > _CACHE_MAX:
-            _cache.clear()
-        _cache[key] = result
+        blob = gzip.compress(json.dumps(result, separators=(",", ":")).encode(), mtime=0)
+        if len(blob) <= _CACHE_BYTES:
+            _cache[key] = blob
+            while sum(map(len, _cache.values())) > _CACHE_BYTES:
+                _cache.popitem(last=False)
         return result
     except Exception:
         logger.exception("native stats: run failed")

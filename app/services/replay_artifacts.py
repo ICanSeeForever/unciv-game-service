@@ -1,0 +1,213 @@
+"""Lazy replay artifacts. One native lane, bounded admission, no external broker.
+
+Cache bytes are compressed and identity-neutral. Callers must authorize each request
+and attach identity fields after decoding. Failed native builds are never persisted.
+"""
+from __future__ import annotations
+
+import asyncio
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+import gzip
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import tempfile
+import threading
+from functools import partial
+
+from app.config import settings
+
+SCHEMA = 'spectator-v2'
+log = logging.getLogger(__name__)
+
+
+class Busy(RuntimeError):
+    pass
+
+
+class Lane:
+    def __init__(self, workers=1, capacity=16):
+        self.executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix='replay')
+        self.capacity = max(workers, capacity)
+        self.pending = 0
+
+    async def run(self, fn, *args, **kwargs):
+        # No await between checking and reserving. Cancellation does not release a
+        # running thread's slot; only completion of the underlying future does.
+        if self.pending >= self.capacity:
+            raise Busy('Replay preparation queue is full')
+        self.pending += 1
+        try:
+            future = asyncio.get_running_loop().run_in_executor(self.executor, partial(fn, *args, **kwargs))
+        except BaseException:
+            self.pending -= 1
+            raise
+        future.add_done_callback(lambda _: setattr(self, 'pending', self.pending - 1))
+        return await asyncio.shield(future)
+
+
+io_lane = Lane(2, settings.replay_queue_size)
+native_lane = Lane(1, settings.replay_queue_size)
+
+
+def file_digest(path: Path) -> str:
+    # stat-only memoization is unsafe: rapid same-size replacements (and restored
+    # timestamps) can alias on real filesystems. Content is the validity boundary.
+    h = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def engine_revision() -> str:
+    """Hash the actual selected rules, wrappers and JAR, not gzip timestamps."""
+    from app.game import native_stats as ns
+    h = hashlib.sha256(SCHEMA.encode())
+    jar = Path(ns._JAR)
+    h.update((file_digest(jar) if jar.is_file() else 'missing-jar').encode())
+    for wrapper in sorted(ns._SRC_DIR.glob('*.java')):
+        h.update(file_digest(wrapper).encode())
+    names = set(ns._MOD_NAMES)
+    bundled = ns._SRC_DIR / 'mods'
+    if bundled.exists():
+        names.update(p.name for p in bundled.iterdir() if p.is_dir())
+    for name in sorted(names):
+        installed = ns._ENGINE_DIR / 'mods' / name
+        root = ns._live_mod_dir(name) or (installed if installed.exists() else bundled / name)
+        h.update(name.encode())
+        for p in sorted((root / 'jsons').rglob('*.json')):
+            h.update(str(p.relative_to(root)).encode())
+            h.update(file_digest(p).encode())
+    return h.hexdigest()
+
+
+class ArtifactCache:
+    def __init__(self, directory='', memory_bytes=0, disk_bytes=0):
+        self.directory = Path(directory) if directory else None
+        self.memory_bytes = max(0, memory_bytes)
+        self.disk_bytes = max(0, disk_bytes)
+        self.memory = OrderedDict()
+        self.size = 0
+        self.lock = threading.Lock()
+        self.flights = {}
+        self.hits = self.misses = 0
+        self.pruned = False
+
+    def _remember(self, key, blob):
+        old = self.memory.pop(key, b'')
+        self.size -= len(old)
+        if len(blob) <= self.memory_bytes:
+            self.memory[key] = blob
+            self.size += len(blob)
+        while self.size > self.memory_bytes:
+            _, old = self.memory.popitem(last=False)
+            self.size -= len(old)
+
+    def _read(self, key):
+        with self.lock:
+            if not self.pruned and self.directory:
+                try:
+                    files = sorted(self.directory.glob('*.json.gz'), key=lambda p: p.stat().st_mtime_ns)
+                    total = sum(p.stat().st_size for p in files)
+                    for p in files:
+                        if total <= self.disk_bytes:
+                            break
+                        total -= p.stat().st_size
+                        p.unlink(missing_ok=True)
+                    # Single API process owns this directory. Remove remnants of
+                    # interrupted atomic writes before admitting the first job.
+                    for p in self.directory.glob('.artifact-*'):
+                        p.unlink(missing_ok=True)
+                    self.pruned = True
+                except OSError:
+                    pass  # disk cache is optional; compute on an I/O failure
+            blob = self.memory.get(key)
+            if blob is not None:
+                self.memory.move_to_end(key)
+            elif self.directory and self.disk_bytes:
+                path = self.directory / (key + '.json.gz')
+                try:
+                    if path.stat().st_size <= self.disk_bytes:
+                        blob = path.read_bytes()
+                        os.utime(path, None)
+                except OSError:
+                    pass
+            if blob is None:
+                return None
+            try:
+                result = json.loads(gzip.decompress(blob))
+            except (OSError, EOFError, ValueError):
+                self.size -= len(self.memory.pop(key, b''))
+                if self.directory:
+                    (self.directory / (key + '.json.gz')).unlink(missing_ok=True)
+                return None
+            self._remember(key, blob)
+            return result
+
+    def _write(self, key, value):
+        blob = gzip.compress(json.dumps(value, separators=(',', ':'), ensure_ascii=False).encode(), mtime=0)
+        with self.lock:
+            self._remember(key, blob)
+            if not self.directory or not self.disk_bytes:
+                return
+            tmp = None
+            try:
+                self.directory.mkdir(parents=True, exist_ok=True)
+                files = sorted(self.directory.glob('*.json.gz'), key=lambda p: p.stat().st_mtime_ns)
+                total = sum(p.stat().st_size for p in files)
+                # Enforce the configured quota even after it was lowered on restart.
+                budget = self.disk_bytes - min(len(blob), self.disk_bytes)
+                for p in files:
+                    if total <= budget:
+                        break
+                    total -= p.stat().st_size
+                    p.unlink(missing_ok=True)
+                if len(blob) > self.disk_bytes:
+                    return
+                with tempfile.NamedTemporaryFile(dir=self.directory, prefix='.artifact-', delete=False) as f:
+                    tmp = Path(f.name)
+                    f.write(blob)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, self.directory / (key + '.json.gz'))
+            except OSError:
+                log.warning('Replay disk cache unavailable; serving computed artifact', exc_info=True)
+            finally:
+                if tmp:
+                    tmp.unlink(missing_ok=True)
+
+    async def get(self, identity, build, lane=native_lane):
+        key = hashlib.sha256(identity.encode()).hexdigest()
+        task = self.flights.get(key)
+        if task is None:
+            if len(self.flights) >= max(1, settings.replay_queue_size):
+                raise Busy('Replay artifact queue is full')
+            async def prepare():
+                value = await io_lane.run(self._read, key)
+                if value is not None:
+                    self.hits += 1
+                    return value
+                self.misses += 1
+                value = await lane.run(build)
+                if value.get('nativeStatus') != 'unavailable':
+                    await io_lane.run(self._write, key, value)
+                return value
+            task = asyncio.create_task(prepare())
+            self.flights[key] = task
+            def done(f):
+                self.flights.pop(key, None)
+                if not f.cancelled():
+                    f.exception()  # retrieve even when every waiter disconnected
+            task.add_done_callback(done)
+        # Each caller owns its returned dict: personalization never mutates shared jobs.
+        value = await asyncio.wait_for(asyncio.shield(task), settings.replay_wait_seconds)
+        import copy
+        return await io_lane.run(copy.deepcopy, value)
+
+
+artifacts = ArtifactCache(settings.replay_cache_dir, settings.replay_cache_memory_bytes,
+                          settings.replay_cache_disk_bytes)

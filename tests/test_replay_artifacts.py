@@ -1,0 +1,237 @@
+import asyncio
+import base64
+import gzip
+import json
+from pathlib import Path
+import threading
+import time
+from unittest.mock import AsyncMock
+
+import pytest
+from fastapi import HTTPException, Response
+from starlette.requests import Request
+from app.game.parser import encode_save, decode_save, save_identity
+from app.services import replay_artifacts as ra
+from app.routers import spectator as s
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def test_content_identity():
+    a = {'turns': 5, 'gameId': 'one', 'nested': {'b': 1, 'a': 2}}
+    b = {'nested': {'a': 2, 'b': 1}, 'gameId': 'one', 'turns': 5}
+    assert encode_save(a) == encode_save(b)
+    old = base64.b64encode(gzip.compress(json.dumps(a).encode(), mtime=123)).decode()
+    assert save_identity(decode_save(old)) == save_identity(a) == save_identity(b)
+    assert save_identity(a) != save_identity({**a, 'gameId': 'reset'})
+
+
+def test_singleflight_ten_and_restart(tmp_path):
+    cache = ra.ArtifactCache(str(tmp_path), 1024, 4096)
+    calls = []
+    def build():
+        calls.append(1)
+        time.sleep(.04)
+        return {'nativeStatus': 'ready', 'data': 'result'}
+    async def work():
+        values = await asyncio.gather(*(cache.get('one', build) for _ in range(10)))
+        assert len(calls) == 1
+        values[0]['data'] = 'personalized'
+        assert values[1]['data'] == 'result'
+        restarted = ra.ArtifactCache(str(tmp_path), 0, 4096)
+        assert (await restarted.get('one', lambda: pytest.fail('must survive restart')))['data'] == 'result'
+    run(work())
+
+
+def test_error_retry_and_unavailable_not_cached(tmp_path):
+    cache = ra.ArtifactCache(str(tmp_path), 1024, 4096)
+    async def work():
+        def bad():
+            raise ValueError('native failed')
+        with pytest.raises(ValueError):
+            await cache.get('one', bad)
+        assert await cache.get('one', lambda: {'nativeStatus': 'unavailable'}) == {'nativeStatus':'unavailable'}
+        assert not list(tmp_path.iterdir())
+        assert await cache.get('one', lambda: {'nativeStatus': 'ready'}) == {'nativeStatus':'ready'}
+        assert cache.misses == 3
+    run(work())
+
+
+def test_quota_corruption_and_revision(tmp_path):
+    cache = ra.ArtifactCache(str(tmp_path), 100, 160)
+    async def work():
+        for i in range(50):
+            await cache.get(str(i), lambda: {'value': str(i) * 5})
+            assert cache.size <= 100
+            assert sum(p.stat().st_size for p in tmp_path.glob('*.json.gz')) <= 160
+        await cache.get('schema-1', lambda: {'v':1})
+        assert await cache.get('schema-2', lambda: {'v':2}) == {'v':2}
+        cache.memory.clear(); cache.size = 0
+        for path in tmp_path.glob('*.json.gz'):
+            path.write_bytes(b'broken')
+        assert await cache.get('schema-2', lambda: {'v':3}) == {'v':3}
+    run(work())
+
+
+def test_cancellation_keeps_slot_and_does_not_cancel_shared_job():
+    lane = ra.Lane(workers=1, capacity=1)
+    started, release = threading.Event(), threading.Event()
+    def blocking():
+        started.set()
+        release.wait(2)
+        return {'ok': True}
+    async def work():
+        cache = ra.ArtifactCache()
+        first = asyncio.create_task(cache.get('one', blocking, lane))
+        while not started.is_set():
+            await asyncio.sleep(.005)
+        second = asyncio.create_task(cache.get('one', blocking, lane))
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        with pytest.raises(ra.Busy):
+            await lane.run(lambda: None)
+        # Other lane (scene / archive / health event loop) remains responsive.
+        assert await ra.io_lane.run(lambda: 42) == 42
+        release.set()
+        assert await second == {'ok':True}
+        await asyncio.sleep(0)
+        assert lane.pending == 0
+    try:
+        run(work())
+    finally:
+        release.set()
+        lane.executor.shutdown()
+
+
+def test_ruleset_jar_schema_invalidation(tmp_path, monkeypatch):
+    from app.game import native_stats as ns
+    source = tmp_path / 'source'
+    rules = source / 'mods' / 'RekMOD' / 'jsons'
+    rules.mkdir(parents=True)
+    table = rules / 'Nations.json'; table.write_text('[]')
+    jar = tmp_path / 'Unciv.jar'; jar.write_bytes(b'one')
+    monkeypatch.setattr(ns, '_SRC_DIR', source)
+    monkeypatch.setattr(ns, '_ENGINE_DIR', tmp_path / 'engine')
+    monkeypatch.setattr(ns, '_JAR', str(jar))
+    monkeypatch.setattr(ns, '_live_mod_dir', lambda name: None)
+    first = ra.engine_revision()
+    table.write_text('[1]')
+    second = ra.engine_revision(); assert first != second
+    jar.write_bytes(b'two')
+    third = ra.engine_revision(); assert third != second
+    monkeypatch.setattr(ra, 'SCHEMA', 'next')
+    assert ra.engine_revision() != third
+
+
+def test_scene_full_identity_personalization_and_no_native_in_scene(monkeypatch, tmp_path):
+    cache = ra.ArtifactCache(str(tmp_path), 4096, 4096)
+    monkeypatch.setattr(s, 'artifacts', cache)
+    monkeypatch.setattr(s, 'engine_revision', lambda: 'engine-v1')
+    native = []
+    monkeypatch.setattr(s, 'compute_income_native', lambda raw: native.append(raw) or {})
+    monkeypatch.setattr(s, '_player_id_to_name', lambda: {'id': 'first-name'})
+    save = {'turns': 1, 'gameParameters': {}, 'civilizations': [
+        {'civName':'Rome', 'playerId':'id', 'playerType':'Human'}]}
+    async def work():
+        scene = await s._artifact_state(save, 'game', part='scene', expose=True)
+        assert not native and scene['nativeStatus'] == 'pending'
+        assert scene['civStats']['Rome']['playerId'] == 'id'
+        full = await s._artifact_state(save, 'game', snapshot_id=scene['snapshotId'])
+        assert full['snapshotId'] == scene['snapshotId'] and full['nativeStatus'] == 'ready'
+        assert len(native) == 1
+        monkeypatch.setattr(s, '_player_id_to_name', lambda: {'id': 'new-name'})
+        again = await s._artifact_state(save, 'other-selector')
+        assert again['civStats']['Rome']['player'] == 'new-name'
+        assert 'playerId' not in again['civStats']['Rome']
+        assert len(native) == 1 and again['gameId'] == 'other-selector'
+        with pytest.raises(HTTPException) as exc:
+            await s._artifact_state({**save,'turns':2}, 'game', snapshot_id=scene['snapshotId'])
+        assert exc.value.status_code == 409
+    run(work())
+    for path in tmp_path.glob('*.json.gz'):
+        raw = gzip.decompress(path.read_bytes())
+        assert b'playerId' not in raw and b'first-name' not in raw and b'new-name' not in raw
+    assert save['gameParameters'] == {}
+
+
+def test_completed_current_is_offline_and_authorization_runs_before_cache(tmp_path, monkeypatch):
+    archive = tmp_path / '1_Rome.tar.gz'; archive.touch()
+    monkeypatch.setattr(s, '_backup_folder', lambda name: tmp_path)
+    monkeypatch.setattr(s, '_session_statuses', lambda: {'game':'finished'})
+    monkeypatch.setattr(s, '_spectate_allowed', lambda *args: True)
+    monkeypatch.setattr(s, '_decode_archive', lambda path: {'turns':1})
+    fetch = AsyncMock(side_effect=AssertionError('network forbidden'))
+    monkeypatch.setattr(s, 'get_save_dict', fetch)
+    monkeypatch.setattr(s, 'artifacts', ra.ArtifactCache())
+    request = Request({'type':'http','headers':[]})
+    async def work():
+        response = await s.game_state('game', request, turn='current', snap=None, rfile=None,
+                                      part='scene', response=Response())
+        assert json.loads(response.body)['turn'] == 1
+        assert response.headers['cache-control'] == 'private, no-store'
+        monkeypatch.setattr(s, '_spectate_allowed', lambda *args: False)
+        with pytest.raises(HTTPException) as exc:
+            await s.game_state('game', request, turn='current', snap=None, rfile=None, part='scene')
+        assert exc.value.status_code == 403
+    run(work())
+    fetch.assert_not_awaited()
+
+
+def test_manifest_retains_same_turn_different_branches(tmp_path):
+    import io
+    import tarfile
+    main, rotation = tmp_path / 'main', tmp_path / 'rotation'
+    main.mkdir(); rotation.mkdir()
+    def archive(root, value):
+        path = root / '1_Rome_same.tar.gz'
+        data = encode_save({'turns':1, 'gameId':value}).encode()
+        with tarfile.open(path, 'w:gz') as tar:
+            info = tarfile.TarInfo('876bb5a6-4544-424b-b70c-d13ace74857e')
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        return path
+    original = archive(main, 'original-map')
+    archive(rotation, 'new-map')
+    items = s._merged_snapshots(main, rotation)
+    assert len(items) == 2 and len({x['snapshotId'] for x in items}) == 2
+    old_id = s._snapshot_id(original)
+    archive(main, 'replacement-map')
+    assert s._snapshot_id(original) != old_id
+
+
+def test_reduced_quota_enforced_on_read_after_restart(tmp_path):
+    cache = ra.ArtifactCache(str(tmp_path), 0, 4096)
+    async def work():
+        for i in range(10):
+            await cache.get(str(i), lambda: {'value': i})
+        leftover = tmp_path / '.artifact-crashed'
+        leftover.write_bytes(b'old')
+        restarted = ra.ArtifactCache(str(tmp_path), 0, 100)
+        await restarted.get('9', lambda: {'value':9})
+        assert sum(p.stat().st_size for p in tmp_path.glob('*.json.gz')) <= 100
+        assert not leftover.exists()
+    run(work())
+
+
+def test_http_scene_contract(monkeypatch, tmp_path):
+    import httpx
+    from app.main import app
+    monkeypatch.setattr(s, '_spectate_allowed', lambda *args: True)
+    monkeypatch.setattr(s, '_backup_folder', lambda _: tmp_path)
+    monkeypatch.setattr(s, '_archives', lambda _: [tmp_path / '1_Rome.tar.gz'])
+    monkeypatch.setattr(s, '_extract_backup_save_by_idx', lambda *args: {'turns':1})
+    monkeypatch.setattr(s, 'artifacts', ra.ArtifactCache())
+    monkeypatch.setattr(s.settings, 'api_key', '')
+    async def work():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            result = await client.get('/spectator/games/game/state?turn=1&snap=0&part=scene')
+            assert result.status_code == 200
+            assert result.json()['nativeStatus'] == 'pending'
+            assert int(result.headers['content-length']) == len(result.content)
+            assert result.headers['cache-control'] == 'private, no-store'
+            stale = await client.get('/spectator/games/game/state?turn=1&snap=0&part=full&snapshotId=wrong')
+            assert stale.status_code == 409
+    run(work())

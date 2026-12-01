@@ -42,6 +42,13 @@ class Settings(BaseSettings):
     # Backup directory (absolute path inside container)
     backup_path: str = ""  # defaults to {civ_path}/backups when empty
 
+    # Persistent derived replay artifacts; empty directory disables disk persistence.
+    replay_cache_dir: str = "/data/replay-cache"
+    replay_cache_disk_bytes: int = 512 * 1024 * 1024
+    replay_cache_memory_bytes: int = 16 * 1024 * 1024
+    replay_queue_size: int = 16
+    replay_wait_seconds: float = 240.0
+
     # Task TTL: how long to keep completed/failed tasks (seconds)
     task_ttl: int = 3600
 

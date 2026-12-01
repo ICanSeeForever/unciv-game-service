@@ -73,12 +73,16 @@ def _preview_path(game_id: str) -> Path:
 
 async def get_save_dict(game_id: str, host: str | None = None) -> dict:
     """Decoded save. ``host`` set → read via GET <host>/files/<id> (external game)."""
+    from app.services.replay_artifacts import io_lane
     if host:
-        return decode_save(await remote.fetch_file(host, game_id))
-    path = _local_path(game_id)
-    if not path.is_file():
-        raise FileNotFoundError(f"Game file not found: {game_id}")
-    return decode_save(path.read_text(encoding="utf-8").strip())
+        raw = await remote.fetch_file(host, game_id)
+        return await io_lane.run(decode_save, raw)
+    def read():
+        path = _local_path(game_id)
+        if not path.is_file():
+            raise FileNotFoundError(f"Game file not found: {game_id}")
+        return decode_save(path.read_text(encoding="utf-8").strip())
+    return await io_lane.run(read)
 
 
 async def get_preview_dict(game_id: str, host: str | None = None) -> dict:

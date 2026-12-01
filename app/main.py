@@ -1,6 +1,8 @@
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI
+from fastapi.responses import JSONResponse
+from app.services.replay_artifacts import Busy
 
 from app.auth import verify_api_key
 from app.routers.backups import router as backups_router
@@ -83,3 +85,9 @@ app.include_router(internal_router, dependencies=_auth)
 @app.get("/health", tags=["health"], summary="Health check")
 async def health():
     return {"status": "ok"}
+
+
+@app.exception_handler(Busy)
+async def replay_busy(request, exc):
+    return JSONResponse({"detail": str(exc)}, status_code=503,
+                        headers={"Retry-After": "2", "Cache-Control": "private, no-store"})
