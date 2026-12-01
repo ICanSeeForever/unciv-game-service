@@ -12,17 +12,17 @@ import logging
 import time
 from pathlib import Path
 
-from fastapi import APIRouter, Body, HTTPException, Query
+from fastapi import APIRouter, Body, HTTPException, Query, Response
 
 from app.config import settings
 from app.game.fetcher import get_save_dict
 from app.game.native_stats import compute_income_native
-from app.services.replay_artifacts import native_lane
+from app.services.replay_artifacts import native_lane, io_lane
 from app.game.parser import encode_save
 from app.routers.spectator import (
     _backup_folder, _demographics_by_civ, _has_live_save, _player_civs,
     _politics, _resolve_uuid, _session_statuses, _tile_owner_by_position,
-    _ENDED_STATUSES,
+    _ENDED_STATUSES, _current_source,
 )
 
 router = APIRouter(prefix="/internal", tags=["internal"])
@@ -85,7 +85,8 @@ def _roster(save: dict) -> list[dict]:
     return out
 
 
-async def _summarize_game(name: str, status: str, host: str | None = None) -> dict | None:
+async def _summarize_game(name: str, status: str, host: str | None = None,
+                          *, fresh_source: bool = False) -> dict | None:
     """Сводка одной игры из живого сейва (roster/turn/map). None если сейва нет.
 
     ``host`` задан (внешняя игра) → сейв тянем через API этого хоста, а не из
@@ -95,7 +96,11 @@ async def _summarize_game(name: str, status: str, host: str | None = None) -> di
         folder = _backup_folder(name)
     except Exception:
         return None
-    uuid = _resolve_uuid(folder)
+    if fresh_source:
+        uuid, source_host = await io_lane.run(_current_source, folder)
+        host = host or source_host
+    else:
+        uuid = await io_lane.run(_resolve_uuid, folder)
     if not uuid:
         return None
     # Локальный live-сейв обязателен только для наших игр; у external его нет.
@@ -172,12 +177,22 @@ async def active_summary() -> dict:
 async def game_summary(
     name: str,
     host: str | None = Query(default=None, description=_HOST_DESC),
+    response: Response = None,
 ) -> dict:
     """Как active-summary, но для одной игры и без фильтра ended (для страницы
     завершённой игры). ``host`` задан → сейв читаем с внешнего хоста (external-игра).
     Если живого сейва нет — минимальный объект из индекса."""
-    status = _session_statuses().get(name, "ended")
-    g = await _summarize_game(name, status, host)
+    if response is not None:
+        response.headers["Cache-Control"] = "private, no-store"
+    status = _session_statuses().get(name)
+    if status is None:
+        raise HTTPException(status_code=404, detail="Unknown game lifecycle")
+    # Never use the informational external TTL cache for this ACL input. A missing
+    # fresh roster must not look like an empty roster (which could grant access).
+    g = await _summarize_game(name, status, host, fresh_source=True)
+    if g is None and status not in _ENDED_STATUSES:
+        raise HTTPException(status_code=503, detail="Fresh game roster unavailable",
+                            headers={"Cache-Control": "private, no-store"})
     if g is None:
         g = {"name": name, "status": status, "turn": 0, "currentPlayer": None,
              "currentTurnStartTime": 0, "mapType": "—", "players": []}

@@ -16,7 +16,9 @@ import os
 from pathlib import Path
 import tempfile
 import threading
-from functools import partial
+import time
+import zlib
+from functools import partial, lru_cache
 
 from app.config import settings
 
@@ -53,14 +55,31 @@ io_lane = Lane(2, settings.replay_queue_size)
 native_lane = Lane(1, settings.replay_queue_size)
 
 
-def file_digest(path: Path) -> str:
-    # stat-only memoization is unsafe: rapid same-size replacements (and restored
-    # timestamps) can alias on real filesystems. Content is the validity boundary.
+def _hash_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open('rb') as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b''):
             h.update(chunk)
     return h.hexdigest()
+
+
+@lru_cache(maxsize=8)
+def _settled_jar_digest(path: str, signature: tuple) -> str:
+    return _hash_file(Path(path))
+
+
+def file_digest(path: Path) -> str:
+    # The 56 MiB runtime JAR dominates warm request hashing. Cache ONLY settled
+    # JARs, with inode/device + ctime + mtime + size, never arbitrary save/rules
+    # files. Rehash recent writes: some filesystems alias rapid same-size writes
+    # within a timestamp tick. ctime cannot be restored by ordinary utime().
+    if path.suffix.lower() == '.jar':
+        st = path.stat()
+        age = time.time_ns() - max(st.st_ctime_ns, st.st_mtime_ns)
+        if age > 2_000_000_000:
+            signature = (st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns)
+            return _settled_jar_digest(str(path), signature)
+    return _hash_file(path)
 
 
 def engine_revision() -> str:
@@ -83,6 +102,14 @@ def engine_revision() -> str:
             h.update(str(p.relative_to(root)).encode())
             h.update(file_digest(p).encode())
     return h.hexdigest()
+
+
+def _optional_unlink(path: Path) -> None:
+    """Cache cleanup cannot turn an otherwise valid response into a failure."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        log.debug("Replay cache cleanup unavailable: %s", path, exc_info=True)
 
 
 class ArtifactCache:
@@ -140,10 +167,10 @@ class ArtifactCache:
                 return None
             try:
                 result = json.loads(gzip.decompress(blob))
-            except (OSError, EOFError, ValueError):
+            except (OSError, EOFError, ValueError, zlib.error):
                 self.size -= len(self.memory.pop(key, b''))
                 if self.directory:
-                    (self.directory / (key + '.json.gz')).unlink(missing_ok=True)
+                    _optional_unlink(self.directory / (key + '.json.gz'))
                 return None
             self._remember(key, blob)
             return result
@@ -178,7 +205,7 @@ class ArtifactCache:
                 log.warning('Replay disk cache unavailable; serving computed artifact', exc_info=True)
             finally:
                 if tmp:
-                    tmp.unlink(missing_ok=True)
+                    _optional_unlink(tmp)
 
     async def get(self, identity, build, lane=native_lane):
         key = hashlib.sha256(identity.encode()).hexdigest()

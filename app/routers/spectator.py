@@ -1370,7 +1370,7 @@ async def _artifact_state(save, game_id, *, part="full", snapshot_id=None,
     digest = await io_lane.run(save_identity, save)
     if snapshot_id and snapshot_id != digest:
         raise HTTPException(status_code=409, detail="Snapshot changed; reload scene")
-    revision = await io_lane.run(engine_revision) if part == "full" else SCHEMA
+    revision = await io_lane.run(engine_revision)
     def build():
         result = _build_state(save, "", include_native=part == "full", personalize=False)
         result.update(snapshotId=digest, artifactRevision=revision)

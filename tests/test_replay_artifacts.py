@@ -235,3 +235,103 @@ def test_http_scene_contract(monkeypatch, tmp_path):
             stale = await client.get('/spectator/games/game/state?turn=1&snap=0&part=full&snapshotId=wrong')
             assert stale.status_code == 409
     run(work())
+
+
+def test_scene_invalidation_on_rules_revision(monkeypatch):
+    monkeypatch.setattr(s, 'artifacts', ra.ArtifactCache(memory_bytes=4096))
+    monkeypatch.setattr(s, '_player_id_to_name', lambda: {})
+    revision = ['rules-1']
+    monkeypatch.setattr(s, 'engine_revision', lambda: revision[0])
+    save = {'turns':1}
+    async def work():
+        a = await s._artifact_state(save, 'game', part='scene')
+        revision[0] = 'rules-2'
+        b = await s._artifact_state(save, 'game', part='scene')
+        assert a['snapshotId'] == b['snapshotId']
+        assert a['artifactRevision'] != b['artifactRevision']
+        assert s.artifacts.misses == 2
+    run(work())
+
+
+def test_corrupt_read_permission_cleanup_is_optional(tmp_path, monkeypatch):
+    cache = ra.ArtifactCache(str(tmp_path), 0, 4096)
+    cache.pruned = True
+    (tmp_path/'key.json.gz').write_bytes(b'corrupt')
+    def denied(*args, **kwargs):
+        raise PermissionError('read-only filesystem')
+    monkeypatch.setattr(Path, 'unlink', denied)
+    assert cache._read('key') is None
+
+
+def test_failed_write_and_failed_temporary_cleanup_are_optional(tmp_path, monkeypatch):
+    cache = ra.ArtifactCache(str(tmp_path), 4096, 4096)
+    def denied(*args, **kwargs):
+        raise PermissionError('read-only filesystem')
+    monkeypatch.setattr(ra.os, 'replace', denied)
+    monkeypatch.setattr(Path, 'unlink', denied)
+    cache._write('key', {'ok':True})
+    assert cache._read('key') == {'ok':True}
+
+
+def test_acl_summary_is_fresh_and_fails_closed(monkeypatch):
+    from app.routers import internal as internal
+    monkeypatch.setattr(internal, '_session_statuses', lambda: {'game':'active'})
+    fresh = AsyncMock(side_effect=[{'players':[{'playerId':'restored'}]}, None])
+    monkeypatch.setattr(internal, '_summarize_game', fresh)
+    monkeypatch.setattr(internal, '_summarize_external', AsyncMock(side_effect=AssertionError('stale cache used')))
+    internal._external_cache['game'] = (time.monotonic(), {'players':[]})
+    async def work():
+        assert (await internal.game_summary('game', host='https://external'))['players'][0]['playerId']=='restored'
+        with pytest.raises(HTTPException) as exc:
+            await internal.game_summary('game', host='https://external')
+        assert exc.value.status_code == 503
+        monkeypatch.setattr(internal, '_session_statuses', lambda: {})
+        with pytest.raises(HTTPException) as exc:
+            await internal.game_summary('unknown', host=None)
+        assert exc.value.status_code == 404
+    try:
+        run(work())
+    finally:
+        internal._external_cache.pop('game', None)
+    assert fresh.await_count == 2
+
+
+def test_jar_settle_cache_and_preserved_mtime_replacement(tmp_path, monkeypatch):
+    import os
+    jar = tmp_path / 'runtime.jar'
+    jar.write_bytes(b'old')
+    before = jar.stat()
+    calls=[]
+    original=ra._hash_file
+    monkeypatch.setattr(ra, '_hash_file', lambda p: calls.append(p) or original(p))
+    # Simulate the passage of time without sleeping. Settled repeated reads reuse
+    # the digest; a replacement changes ctime even when mtime/size are restored.
+    clock = time.time_ns() + 3_000_000_000
+    monkeypatch.setattr(ra.time, 'time_ns', lambda: clock)
+    first = ra.file_digest(jar)
+    assert ra.file_digest(jar) == first and len(calls)==1
+    replacement = tmp_path/'replacement'
+    replacement.write_bytes(b'new')
+    os.utime(replacement, ns=(before.st_atime_ns,before.st_mtime_ns))
+    os.replace(replacement,jar)
+    assert ra.file_digest(jar) != first and len(calls)==2
+
+
+def test_summary_live_rollback_restored_participant(monkeypatch, tmp_path):
+    from app.routers import internal as internal
+    monkeypatch.setattr(internal, '_backup_folder', lambda _: tmp_path)
+    monkeypatch.setattr(internal, '_current_source', lambda _: ('new-game-uuid', 'https://external'))
+    monkeypatch.setattr(internal, '_resolve_uuid', lambda _: pytest.fail('must use current params, not old archive UUID'))
+    save = {'turns':2,'civilizations':[{'civName':'Rome','playerId':'restored',
+                                      'playerType':'Human','cities':[{}]}]}
+    fetch = AsyncMock(side_effect=[{'turns':3,'civilizations':[]}, save])
+    monkeypatch.setattr(internal, 'get_save_dict', fetch)
+    async def work():
+        first = await internal._summarize_game('game','active', fresh_source=True)
+        second = await internal._summarize_game('game','active', fresh_source=True)
+        assert first['players']==[]
+        assert second['turn']==2 and second['players'][0]['playerId']=='restored'
+        assert second['players'][0]['alive'] is True
+    run(work())
+    assert fetch.await_count==2
+    fetch.assert_awaited_with('new-game-uuid','https://external')

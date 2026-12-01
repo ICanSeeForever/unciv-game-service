@@ -23,7 +23,7 @@ Existing FastAPI/asyncio/thread pool/files/gzip suffice; no Redis or worker serv
 * Omitted part or `part=full` retains the full legacy shape plus
   `nativeStatus: ready|unavailable`. Unavailable is not cached as success.
 * Both return `snapshotId` (SHA-256 canonical original decoded save, BEFORE speed
-  remapping/unboxing) and `artifactRevision` (scene schema; full engine fingerprint).
+  remapping/unboxing) and `artifactRevision` (engine/rules fingerprint for both scene and full).
 * Follow scene with full using SAME selectors AND `snapshotId=<scene.snapshotId>`.
   If selected content changed (Current, rotation replacement, idx movement), 409;
   reload scene. Never attach full to scene unless snapshotId matches and the UI
@@ -57,8 +57,13 @@ oldest-access eviction, atomic replace, restart reuse, corruption recovery and
 startup enforcement after quota reduction. Native result RAM LRU is independently
 bounded to 8 MiB compressed bytes. Failed build tasks are removed and retryable.
 All archive/cache/hash/build/state JSON serialization runs outside the event loop.
-Content hashes deliberately do NOT rely on size/mtime: same-size rapid replacement
-aliased timestamps in an acceptance test. This costs content reads on validation.
+Rules/save content hashes never use stat-only memoization. A measured follow-up
+caches only settled runtime JAR digests, keyed by device/inode/size/ctime/mtime;
+files written within the last two seconds (or future timestamps) always rehash.
+This avoids rapid same-size timestamp aliasing while eliminating repeated 56 MiB
+JAR reads. Rules JSON, wrappers and archive bytes remain content-checked each time.
+Ordinary in-place writes/utime or atomic replacement invalidate the JAR digest;
+privileged filesystem snapshots that restore ctime/inode require process restart.
 
 ## Deployment requirements (not executed)
 
@@ -81,7 +86,8 @@ aliased timestamps in an acceptance test. This costs content reads on validation
    time. In-process cache counters/queue occupancy exist; phase metrics, request-ID
    correlation, loop-lag telemetry and production p95 measurements remain follow-up.
 
-No production JVM/browser benchmark performed. The queue is a bounded first-step
+No workload executed on production and no browser benchmark performed. A local
+real-JVM smoke using read-only copied production fixtures is recorded below. The queue is a bounded first-step
 thread executor, not a new process worker or priority/prefetch scheduler. An already
 accepted preparation may finish after all viewers disconnect. Large initial
 manifests hash/decode snapshots lazily on first request and keep only bounded ID
@@ -99,3 +105,57 @@ personalization; scene avoids native; guarded full rejects changed snapshot;
 offline completed Current; auth before cache; same-turn branch preservation;
 ASGI status/headers/content length. Existing accumulated/trades/notifications/etc.
 regressions are included.
+
+
+## Integration follow-up / release findings
+
+Follow-up changes:
+
+- Scene now uses the same content-based engine/rules artifactRevision as full;
+  changing rules produces a new scene artifact even with unchanged snapshotId.
+- Corrupt-cache unlink and failed atomic-write temporary cleanup cannot propagate
+  permission errors. Malformed gzip deflate errors also degrade to recomputation.
+- `/internal/game-summary/{name}` never reads the informational external TTL cache.
+  It resolves fresh game_params UUID/host (not a potentially old archive UUID),
+  reads a fresh save, sends private/no-store, returns 503 when an active roster
+  cannot be obtained, and 404 for unknown lifecycle. A known ended game may still
+  return the minimal informational summary. Core MUST fail closed on 503/404;
+  do not convert either into an empty roster or reuse an earlier permission.
+  Global informational active-summary behavior/TTL was deliberately retained.
+
+### Local production-like smoke (2026-12-01, no deployment)
+
+Read-only SSH copied `IronLeague-S2G2/106_Bulgaria_2026-11-26_13-09-10.tar.gz`,
+production Unciv.jar (56 MiB), installed rules and compiled native wrappers.
+Sensitive save itself is NOT in Git. Smoke script/results are under
+`/tmp/replay-smoke-s2g2/`. Local runtime: Temurin Java 21 JRE; the host Java 17
+cannot load production class version 65, and the copied production Java 21 binary
+requires newer glibc. No packages/system configuration were changed. Compiled
+wrappers/resources were supplied from production; javac cold compilation is NOT
+included in the native-cold timing. Created native daemon was stopped in finally.
+
+Snapshot: turn 106, 1925 tiles. Actual native result: ready, 24 civilization income
+entries, 61 cities with native strength, 1058 tiles with realYield. Scene omitted
+income/ranking, city growthTurns/strength and realYield, with status pending. Full
+kept the same canonical snapshotId; changed snapshot returned 409.
+
+| Measurement | Local elapsed |
+| --- | ---: |
+| Archive read + decode | 24 ms |
+| Revision, forced JAR digest miss, median of 12 | 128.5 ms |
+| Revision first application-cache miss | 129.3 ms |
+| Revision warm, median / max of 11 | 5.49 / 5.70 ms |
+| Scene, empty artifact cache | 341 ms |
+| Scene, warm artifact cache | 143 ms |
+| Full, empty cache + cold JVM (precompiled wrappers) | 2471 ms |
+| Full, warm artifact cache | 150 ms |
+
+Cache counters: two misses/two hits. No OS page-cache flushing was attempted;
+these are local single-run timings, NOT production/network/browser p95 targets.
+Re-run through the integrated core to validate query forwarding, ACL errors and
+masking; frontend scene/full integration is outside this backend checkout.
+
+Final regression run: 83 passed and 3 subtests passed (one existing Pydantic config
+deprecation warning). Includes scene-rules invalidation, denied corruption cleanup,
+denied replace+temporary unlink, settled JAR replacement, fresh ACL read failure,
+and restored live participant after rollback.
