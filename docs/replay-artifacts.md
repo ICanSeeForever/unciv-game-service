@@ -30,9 +30,12 @@ Existing FastAPI/asyncio/thread pool/files/gzip suffice; no Redis or worker serv
   request generation is still current. This is a full replacement, not a patch.
 * Core must forward part/snapshotId and status 409. Default full keeps old core/UI
   functional if they do not yet support the additive contract.
-* Metadata snapshots include snapshotId; detail includes manifestRevision. Preserve
-  same turn/nation on different branches. idx and rfile remain mutable selectors,
-  not immutable identifiers. snapshotId is a guard, NOT an independent lookup URL.
+* Metadata snapshots expose `archiveDigest: "sha256:<compressed-archive hash>"`;
+  they currently omit optional `snapshotId`. Detail includes manifestRevision.
+  archiveDigest is NOT canonical snapshotId and MUST NOT be sent as the full-state
+  snapshotId guard. Obtain that guard from scene. Preserve same turn/nation on
+  different branches. idx/rfile remain mutable selectors, not immutable IDs.
+  snapshotId is a guard, NOT an independent lookup URL.
 * Both state response types are private/no-store. Shared artifacts contain no
   player/playerId fields; current names and IDs are applied on each response after
   access checks. Core must still enforce ACL and strip playerId per existing policy.
@@ -90,8 +93,9 @@ No workload executed on production and no browser benchmark performed. A local
 real-JVM smoke using read-only copied production fixtures is recorded below. The queue is a bounded first-step
 thread executor, not a new process worker or priority/prefetch scheduler. An already
 accepted preparation may finish after all viewers disconnect. Large initial
-manifests hash/decode snapshots lazily on first request and keep only bounded ID
-memoization; there is no eager whole-history scene/native precompute.
+manifests stream-hash compressed archive bytes without decoding saves or building
+canonical identities. No canonical-ID memo is required; there is no eager
+whole-history scene/native precompute.
 
 ## Verification
 
@@ -159,3 +163,52 @@ Final regression run: 83 passed and 3 subtests passed (one existing Pydantic con
 deprecation warning). Includes scene-rules invalidation, denied corruption cleanup,
 denied replace+temporary unlink, settled JAR replacement, fresh ACL read failure,
 and restored live participant after rollback.
+
+
+## Cold-manifest follow-up (2026-12-01)
+
+Production feedback: first S2G2 metadata was 7.028 s (warm 0.103 s) because the
+initial implementation decoded/canonicalized all 124 saves to construct IDs.
+That work is removed from metadata. Each compressed archive is hashed in 1 MiB
+chunks on the existing bounded short-work lane; memory does not grow with save
+payload sizes and no decoded-save cache/precompute or background task is added.
+Canonical snapshotId is still computed on scene/full selection and remains the
+authoritative guard. The frontend does not consume metadata snapshotId.
+
+Duplicate semantics are deliberately conservative: backup entries byte-identical
+to a rotation archive are omitted in favor of rotation, as before. Same-turn
+branches with different archive content remain. Two repackaged archives of the
+same logical save may now both appear; identifying their semantic equality would
+require the expensive inflation this change removes. Never deduplicate on
+turn/nation, filename, mtime or idx. archiveDigest changes on byte replacement,
+even with preserved size/mtime, and consequently changes manifestRevision.
+An exact copied archive keeps its digest. Metadata does not claim that
+archiveDigest and snapshotId have interchangeable meanings.
+
+Legacy current-UUID discovery now iterates tar headers and stops at the first
+save entry instead of getmembers() scanning the complete archive. Normal
+current-pointer resolution from game_params is unchanged.
+
+### Full real-S2G2 metadata benchmark
+
+Read-only SSH copied all 124 production archives (11,746,024 compressed bytes).
+No production code/config changes or load test. Local first ASGI request, new
+Python process, no application manifest/cache warmup:
+
+| Measurement | Elapsed |
+| --- | ---: |
+| First actual ASGI GET /spectator/games/IronLeague-S2G2 | **34.93 ms** |
+| New direct metadata handler | 31.58 ms |
+| Warm handler median / max, 10 samples | 30.63 / 34.61 ms |
+| Previous cold algorithm on identical fixture/machine | 4303.35 ms |
+| Save decodes, new / previous | **0 / 124** |
+
+No OS page-cache flushing was attempted; not a production/network p95 claim.
+All 124 entries returned. Benchmark runner/results:
+`/tmp/replay-smoke-s2g2/manifest_smoke.py`, `manifest-results.json`.
+Fixtures contain private saves and remain outside Git. Existing scene/full
+contract is unchanged; frontend/core need no new query parameters.
+
+Regression result: **85 passed, 3 subtests passed**. Added explicit no-decode
+manifest assertions, exact-copy dedup/repacked retention, same-turn branch
+preservation, and manifestRevision invalidation with preserved mtime/size.

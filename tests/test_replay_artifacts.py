@@ -196,10 +196,10 @@ def test_manifest_retains_same_turn_different_branches(tmp_path):
     original = archive(main, 'original-map')
     archive(rotation, 'new-map')
     items = s._merged_snapshots(main, rotation)
-    assert len(items) == 2 and len({x['snapshotId'] for x in items}) == 2
-    old_id = s._snapshot_id(original)
+    assert len(items) == 2 and len({x['archiveDigest'] for x in items}) == 2
+    old_id = s._archive_identity(original)
     archive(main, 'replacement-map')
-    assert s._snapshot_id(original) != old_id
+    assert s._archive_identity(original) != old_id
 
 
 def test_reduced_quota_enforced_on_read_after_restart(tmp_path):
@@ -335,3 +335,54 @@ def test_summary_live_rollback_restored_participant(monkeypatch, tmp_path):
     run(work())
     assert fetch.await_count==2
     fetch.assert_awaited_with('new-game-uuid','https://external')
+
+
+def test_manifest_no_decode_exact_copy_dedup_and_repacked_retention(tmp_path, monkeypatch):
+    import io
+    import tarfile
+    import shutil
+    main, rotation = tmp_path/'main', tmp_path/'rotation'
+    main.mkdir(); rotation.mkdir()
+    data = encode_save({'turns':1,'gameId':'same'}).encode()
+    def pack(path, mtime):
+        with tarfile.open(path, 'w:gz') as tar:
+            info = tarfile.TarInfo('876bb5a6-4544-424b-b70c-d13ace74857e')
+            info.size=len(data); info.mtime=mtime
+            tar.addfile(info,io.BytesIO(data))
+    a=main/'1_Rome_first.tar.gz'; pack(a,1)
+    identical=rotation/'1_Rome_copy.tar.gz'; shutil.copyfile(a,identical)
+    repacked=main/'1_Rome_repacked.tar.gz'; pack(repacked,2)
+    def forbidden(*args, **kwargs):
+        pytest.fail('metadata must not decode/canonicalize historical saves')
+    monkeypatch.setattr(s,'_decode_archive',forbidden)
+    monkeypatch.setattr(s,'decode_save',forbidden)
+    monkeypatch.setattr(s,'save_identity',forbidden)
+    items=s._merged_snapshots(main,rotation)
+    assert len(items)==2  # exact main copy removed; repacked content conservatively kept
+    assert len({x['archiveDigest'] for x in items})==2
+    assert any(x.get('rfile')==identical.name for x in items)
+    assert all('snapshotId' not in x for x in items)
+    assert all(x['archiveDigest'].startswith('sha256:') for x in items)
+
+
+def test_manifest_revision_invalidates_replacement_with_preserved_mtime(tmp_path, monkeypatch):
+    import os
+    archive=tmp_path/'1_Rome_saved.tar.gz'
+    # Metadata digests opaque compressed bytes; it does not parse a tar at all
+    # when game_params supplies the current pointer.
+    archive.write_bytes(b'old')
+    st=archive.stat()
+    monkeypatch.setattr(s,'_spectate_allowed',lambda *args:True)
+    monkeypatch.setattr(s,'_backup_folder',lambda _:tmp_path)
+    monkeypatch.setattr(s,'_current_source',lambda _:('game-id',None))
+    monkeypatch.setattr(s,'_rotate_folder',lambda _:None)
+    monkeypatch.setattr(s,'_has_live_save',lambda _:False)
+    monkeypatch.setattr(s,'_decode_archive',lambda *_:pytest.fail('metadata inflated archive'))
+    request=Request({'type':'http','headers':[]})
+    before=s._game_detail('game',request,False)
+    archive.write_bytes(b'new')
+    os.utime(archive,ns=(st.st_atime_ns,st.st_mtime_ns))
+    after=s._game_detail('game',request,False)
+    assert before['manifestRevision'] != after['manifestRevision']
+    assert before['snapshots'][0]['idx'] == after['snapshots'][0]['idx']
+    assert before['snapshots'][0]['archiveDigest'] != after['snapshots'][0]['archiveDigest']

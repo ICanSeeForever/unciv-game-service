@@ -9,7 +9,6 @@ from httpx import HTTPStatusError, RequestError
 import json
 import copy
 import hashlib
-import functools
 import asyncio
 import time
 import os
@@ -128,13 +127,14 @@ def _turns_of(folder: Path) -> list[int]:
     return sorted(turns)
 
 
-@functools.lru_cache(maxsize=512)
-def _archive_snapshot_id(path: str, content_digest: str) -> str:
-    return save_identity(_decode_archive(Path(path)))
+def _archive_identity(path: Path) -> str:
+    """Digest of compressed archive bytes, NOT canonical decoded snapshotId.
 
-
-def _snapshot_id(path: Path) -> str:
-    return _archive_snapshot_id(str(path), file_digest(path))
+    Metadata must never inflate historical saves. Exact archive copies can be
+    deduplicated cheaply; differently packed representations are conservatively
+    retained until selected. Scene/full owns the authoritative save identity.
+    """
+    return "sha256:" + file_digest(path)
 
 
 def _snapshots_of(folder: Path) -> list[dict]:
@@ -153,7 +153,7 @@ def _snapshots_of(folder: Path) -> list[dict]:
             continue
         nation = parts[1] if len(parts) > 1 else ""
         ts = "_".join(parts[2:]) if len(parts) > 2 else ""
-        out.append({"idx": idx, "turn": int(head), "nation": nation, "ts": ts, "snapshotId": _snapshot_id(p)})
+        out.append({"idx": idx, "turn": int(head), "nation": nation, "ts": ts, "archiveDigest": _archive_identity(p)})
     return out
 
 
@@ -171,7 +171,7 @@ def _snapshot_key(turn: int, nation: str) -> tuple[int, str]:
 
 def _merged_snapshots(folder: Path, rot: Path) -> list[dict]:
     """Снапшоты бэкапа + ротации в общей хронологии (mtime). Только одинаковое
-    содержимое дедуплицируется; одинаковый ход/нация другой ветки сохраняется. Записи ротации адресуются именем файла
+    архивное содержимое (байт-в-байт) дедуплицируется; одинаковый ход/нация другой ветки сохраняется. Записи ротации адресуются именем файла
     (``rfile``): ротация крутится, позиционный idx у неё нестабилен."""
     rot_items: list[tuple[float, dict]] = []
     for p in _archives(rot):
@@ -184,13 +184,13 @@ def _merged_snapshots(folder: Path, rot: Path) -> list[dict]:
             "ts": "_".join(parts[2:]) if len(parts) > 2 else "",
             "src": "rotate",
             "rfile": p.name,
-            "snapshotId": _snapshot_id(p),
+            "archiveDigest": _archive_identity(p),
         }))
-    rot_keys = {s["snapshotId"] for _, s in rot_items}
+    rot_keys = {s["archiveDigest"] for _, s in rot_items}
     archives = _archives(folder)
     main_items: list[tuple[float, dict]] = []
     for s in _snapshots_of(folder):
-        if s["snapshotId"] in rot_keys:
+        if s["archiveDigest"] in rot_keys:
             continue
         main_items.append((archives[s["idx"]].stat().st_mtime, {**s, "src": "backup"}))
     merged = main_items + rot_items
@@ -244,10 +244,13 @@ def _resolve_uuid(folder: Path) -> str | None:
     """The game's live UUID, read from the save entry name inside its first backup."""
     for archive in _archives(folder):
         try:
-            with tarfile.open(archive, "r:gz") as tar:
-                member = _save_member(tar)
-                if member:
-                    return os.path.basename(member.name)
+            # Legacy metadata fallback needs only the entry name, not a scan of
+            # all gzip contents via getmembers(). Stop at the first save header.
+            with tarfile.open(archive, "r|gz") as tar:
+                for member in tar:
+                    base = os.path.basename(member.name)
+                    if "-" in base and "Preview" not in base:
+                        return base
         except (tarfile.TarError, OSError):
             continue
     return None
@@ -1337,7 +1340,7 @@ def _game_detail(
     name: str,
     request: Request,
     rotate: bool = Query(False, description="Подмешать снапшоты из ротации "
-                         "(rotate/{name}); совпадающие ход+нация берутся из ротации"),
+                         "(rotate/{name}); точные копии архивов берутся из ротации"),
 ):
     if not _spectate_allowed(name, request):
         raise HTTPException(status_code=403, detail="Game is not finished")
