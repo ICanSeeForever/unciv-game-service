@@ -39,19 +39,34 @@ rollback references. Build and config validation precede container replacement.
 Only `up -d --no-build --no-deps SERVICE` is used. HTTP /health (web /), running
 state, optional Docker health status and exact image ID must all pass.
 
-After success only the recognized emergency replay build.context/image fields
-are removed from the original JSON override; all other keys are preserved.
-Unknown override pins fail closed. Active release config is `compose.json` in
-the printed release directory; SUCCESS.json records SHA/new/old images. Future
-Actions deployments again snapshot live operational Compose files and choose
-the new exact SHA. Plain `docker compose up --build` in the old checkout is NOT
-a release method: it still contains historical sources. Use Actions exclusively.
+Root JSON override retains updated managed Actions build.context/image/revision
+pins; all other override keys are preserved. Recognized replay and Actions pins
+are accepted, unknown pins fail closed. Thus ordinary root Compose resolves the
+released image/source rather than historical dirty code (normal releases still
+MUST use Actions). `/var/docker/releases/actions/SERVICE/active.json` atomically
+records active compose.json, image ID and SHA. Subsequent releases resolve the
+container's config_files label, validate runtime agreement with root Compose and
+pointer, and reject drift before build. Operational changes need deliberate
+reconciliation of root and active config, not silently adopting one side.
+Root pins/config, running image and pointer are rolled back together on failure.
+SUCCESS.json includes Actions run URL and run attempt, explicitly passed through
+sudo from known workflow context. Protected `build.log` retains stdout/stderr;
+CI prints its path but never its contents. Inventory files/logs can contain
+secrets and must remain host-local and root-readable only.
+
+The global lock wait is bounded to 300s (failure means retry the workflow), build
+1500s plus 20s kill grace, Compose lifecycle commands 180s, and each health phase
+180s. This leaves margin below SSH55m/job60m for rollback; schedule repositories
+sequentially instead of relying on a long queue. SIGTERM/HUP during the critical
+config/activation/pointer transaction raise into rollback; repeated signals are
+ignored during recovery. SIGKILL/power loss cannot be handled. Build occurs before
+any live mutation. No shell/stdout build transcript is emitted to Actions.
 
 ## Rollback and recovery
 
 Failed recreation or health automatically recreates the old exact image from
 `rollback.json` and verifies it, then fails the job. A build/config failure never
-recreates a container. Migration/write failure also restores override and old
+recreates a container. Config/pointer/write failure also restores override, pointer and old
 image. If rollback fails the job is red; operator investigation is mandatory.
 No algorithm can recover from host power loss or SIGKILL automatically; retained
 rollback records remain usable. For emergency operator recovery (not normal
@@ -63,7 +78,9 @@ sudo docker compose --project-directory /var/docker/compose/SERVICE \
   up -d --no-build --no-deps SERVICE
 ```
 
-Then verify old image ID and local health. The baseline image and all mounts are
+For manual disaster recovery also restore docker-compose.override.yml.before
+and active.before.json (or remove the pointer if none existed), then verify root
+Compose agreement, old image ID and local health. The baseline image and all mounts are
 retained. Do not remove old images/release directories until rollback retention
 is explicitly decided. Upload archives and release snapshots currently require
 operator retention housekeeping; this script never prunes them.
@@ -83,6 +100,7 @@ verify authenticated replay, frontend assets and preserved feature endpoints
 through the public entry point after all three workflows. No browser is started.
 
 Tests: `python3 -m unittest discover -s scripts -p test_deploy_release.py -v`.
-Unit tests cover preservation/idempotence/unknown pins and exact-image rollback
-on failed recreate and failed health. They do not prove live rollout; release
+Unit tests cover preservation/idempotence/unknown pins, bounded lock wait, two
+consecutive releases/root pins/drift, and config+pointer+image rollback on failed
+health or SIGTERM, as well as failed recreation/build. They do not prove live rollout; release
 must be monitored through Actions and post-release public checks.

@@ -75,7 +75,7 @@ class ReleaseTests(unittest.TestCase):
                 if args[0] == 'timeout':
                     raise subprocess.CalledProcessError(1, args)
                 return ''
-            with patch.object(release, 'COMPOSE_ROOT', base / 'compose'), patch.object(release, 'RELEASE_ROOT', base / 'releases'), patch.object(release, 'LOCK_PATH', base / 'lock'), patch.object(release, 'run', runner):
+            with patch.object(release, 'COMPOSE_ROOT', base / 'compose'), patch.object(release, 'RELEASE_ROOT', base / 'releases'), patch.object(release, 'LOCK_PATH', base / 'lock'), patch.object(release, 'run', runner), patch.object(release.subprocess, 'run', side_effect=subprocess.CalledProcessError(1, ['build'])):
                 with self.assertRaises(subprocess.CalledProcessError):
                     release.deploy(service, sha, archive)
             self.assertEqual((root / 'docker-compose.override.yml').read_text(), original)
@@ -89,5 +89,77 @@ class ReleaseTests(unittest.TestCase):
         events = []
         activate(lambda *args: events.append(args), 'new', 'old', 'unciv-web', 'new-id', 'old-id', lambda *args: None)
         self.assertEqual(len(events), 1)
+
+
+class TransactionTests(unittest.TestCase):
+    def test_lock_timeout(self):
+        with patch.object(release.fcntl, 'flock', side_effect=BlockingIOError), patch.object(release.time, 'monotonic', side_effect=[0, 301]):
+            with self.assertRaises(TimeoutError): release.acquire_lock(object())
+
+    def scenario(self, failure=None):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            service = 'unciv-web'
+            root = base / 'compose' / service
+            root.mkdir(parents=True)
+            override = root / 'docker-compose.override.yml'
+            original = {'services': {service: {'image': 'local/unciv-web:replay-old', 'build': {'context': '/var/docker/releases/replay-20261201/web'}, 'environment': {'KEEP': 'yes'}, 'volumes': ['/cache:/cache']}}}
+            override.write_text(json.dumps(original))
+            (root / 'docker-compose.yml').write_text('services: {}')
+            state = {'image': 'old-id', 'config': None, 'tag': None}
+            events = []
+            def runner(*args, **kwargs):
+                events.append(args)
+                if args[:2] == ('docker', 'inspect'):
+                    labels = {'com.docker.compose.project': service}
+                    if state['config']: labels['com.docker.compose.project.config_files'] = state['config']
+                    return json.dumps([{'Image': state['image'], 'Config': {'Labels': labels}}])
+                if args[:3] == ('docker', 'image', 'inspect'):
+                    return json.dumps([{'Id': state['tag'], 'Config': {'Labels': {'org.opencontainers.image.revision': args[-1].split('git-')[-1]}}}])
+                if 'config' in args and '--format' in args:
+                    return Path(args[args.index('-f') + 1]).read_text() if '-f' in args else override.read_text()
+                if 'up' in args:
+                    config = Path(args[args.index('-f') + 1])
+                    state['config'] = str(config)
+                    state['image'] = json.loads(config.read_text())['services'][service]['image']
+                return ''
+            def verifier(service, image):
+                if failure and image == 'local/unciv-web:git-' + 'b' * 40:
+                    if failure == 'signal':
+                        release.signal.raise_signal(release.signal.SIGTERM)
+                    raise RuntimeError('health failed')
+                self.assertEqual(state['image'], image)
+            with patch.object(release, 'COMPOSE_ROOT', base / 'compose'), patch.object(release, 'RELEASE_ROOT', base / 'releases'), patch.object(release, 'LOCK_PATH', base / 'lock'), patch.object(release, 'run', runner), patch.object(release.subprocess, 'run'), patch.object(release, 'health', verifier):
+                for letter in ('a', 'b'):
+                    sha = letter * 40
+                    archive = base / (letter + '.tar')
+                    with tarfile.open(archive, 'w', format=tarfile.PAX_FORMAT, pax_headers={'comment': sha}) as tar:
+                        tar.addfile(tarfile.TarInfo('Dockerfile'))
+                    state['tag'] = 'local/unciv-web:git-' + sha
+                    if letter == 'b' and failure:
+                        with self.assertRaises((RuntimeError, InterruptedError)):
+                            release.deploy(service, sha, archive)
+                    else:
+                        release.deploy(service, sha, archive)
+                expected = ('a' if failure else 'b') * 40
+                pointer = json.loads((base / 'releases' / service / 'active.json').read_text())
+                self.assertEqual(pointer['sha'], expected)
+                pins = json.loads(override.read_text())['services'][service]
+                self.assertEqual(pins['image'], 'local/unciv-web:git-' + expected)
+                self.assertIn(expected, pins['build']['context'])
+                self.assertEqual(pins['environment'], {'KEEP': 'yes'})
+                # Normal root Compose and next deploy see the same runtime/pins,
+                # including after rollback config_files points to rollback.json.
+                active = json.loads(Path(state['config']).read_text())
+                release.validate_active(json.loads(override.read_text()), active, pointer, service, {'Image': state['image']})
+                changed = json.loads(override.read_text())
+                changed['services'][service]['environment']['KEEP'] = 'drift'
+                with self.assertRaises(ValueError):
+                    release.validate_active(changed, active, pointer, service, {'Image': state['image']})
+                self.assertFalse(any('down' in c or 'reset' in c for c in events))
+
+    def test_two_releases_root_pins_and_drift(self): self.scenario()
+    def test_second_release_health_failure_restores_config_pointer_image(self): self.scenario('health')
+    def test_sigterm_during_activation_restores_config_pointer_image(self): self.scenario('signal')
 
 if __name__ == '__main__': unittest.main()
