@@ -128,3 +128,15 @@ def test_auth_retries_share_deadline(fake_egress, monkeypatch):
         asyncio.run(remote.put_file('https://example.invalid', 'game', raw, uid='caller'))
     assert len(calls) == 2  # third credential must not receive a fresh budget
     assert len(closed) == 2
+
+
+def test_success_log_never_exposes_proxy_credentials(fake_egress, monkeypatch, caplog):
+    monkeypatch.setattr(remote, '_UPLOAD_PROXIES', ['http://secret-user:secret-password@proxy-one'])
+    async def handler(proxy, request):
+        return httpx.Response(200)
+    fake_egress(handler)
+    with caplog.at_level('INFO', logger=remote.__name__):
+        asyncio.run(remote.put_file('https://example.invalid', 'game', '{}'))
+    assert 'via proxy #1' in caplog.text
+    assert 'secret-user' not in caplog.text
+    assert 'secret-password' not in caplog.text

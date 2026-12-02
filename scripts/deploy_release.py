@@ -13,6 +13,7 @@ import subprocess
 import tarfile
 import time
 import urllib.request
+from urllib.parse import quote, urlsplit
 
 COMPOSE_ROOT = Path('/var/docker/compose')
 RELEASE_ROOT = Path('/var/docker/releases/actions')
@@ -50,6 +51,41 @@ def migrate_override(obj, service, source=None, image=None):
         node.setdefault('build', {})['context'] = str(source)
         node['build'].setdefault('labels', {})['org.opencontainers.image.revision'] = image.rsplit('-', 1)[-1]
         node['image'] = image
+    return result
+
+def upload_proxy_environment(path):
+    """Explicit host-secret migration; never include secret values in errors."""
+    try:
+        proxies = json.loads(Path(path).read_text())['proxies']
+        expected = [('Lithium', '167.172.169.173', 8888), ('Helium', '31.56.85.170', 25288)]
+        if len(proxies) != len(expected):
+            raise ValueError()
+        urls = []
+        for item, (name, host, port) in zip(proxies, expected):
+            parsed = urlsplit(item['url'])
+            if (item['name'], parsed.scheme, parsed.hostname, parsed.port) != (name, 'http', host, port):
+                raise ValueError()
+            if parsed.username or parsed.password or parsed.path not in ('', '/') or parsed.query or parsed.fragment:
+                raise ValueError()
+            username, password = item.get('username'), item.get('password')
+            credentials = ''
+            if name == 'Helium':
+                if not isinstance(username, str) or not username or not isinstance(password, str) or not password:
+                    raise ValueError()
+                credentials = quote(username, safe='') + ':' + quote(password, safe='') + '@'
+            elif username or password:
+                raise ValueError()
+            urls.append(f'http://{credentials}{host}:{port}')
+        return {'UNCIV_UPLOAD_PROXY': ','.join(urls)}
+    except Exception:
+        raise ValueError('Invalid host upload proxy secret; inspect protected file') from None
+
+
+def apply_runtime_environment(config, service, environment):
+    """Change only the authorized environment keys on a new config copy."""
+    result = copy.deepcopy(config)
+    if environment:
+        result.setdefault('services', {}).setdefault(service, {}).setdefault('environment', {}).update(environment)
     return result
 
 def acquire_lock(lock, seconds=300):
@@ -122,9 +158,12 @@ def activate(compose, candidate, rollback, service, image, old_image, verifier=h
         verifier(service, old_image)
         raise
 
-def deploy(service, sha, archive):
+def deploy(service, sha, archive, upload_proxies_file=None):
     if service not in SERVICES or not re.fullmatch('[0-9a-f]{40}', sha):
         raise ValueError('Invalid service/SHA')
+    if upload_proxies_file and service != 'unciv-game-service':
+        raise ValueError('Upload proxy migration is game-service only')
+    environment = upload_proxy_environment(upload_proxies_file) if upload_proxies_file else {}
     os.umask(0o077)
     root = COMPOSE_ROOT / service
     releases = RELEASE_ROOT / service
@@ -179,7 +218,7 @@ def deploy(service, sha, archive):
         rollback['services'][service].pop('build', None)
         rollback_path = release / 'rollback.json'
         write(rollback_path, rollback)
-        candidate = copy.deepcopy(current)
+        candidate = apply_runtime_environment(current, service, environment)
         node = candidate['services'][service]
         build = node.setdefault('build', {})
         if isinstance(build, str):
@@ -200,6 +239,7 @@ def deploy(service, sha, archive):
         if image['Config']['Labels'].get('org.opencontainers.image.revision') != sha:
             raise RuntimeError('Built revision mismatch')
         migrated = migrate_override(json.loads(original) if original else {}, service, source, node['image'])
+        migrated = apply_runtime_environment(migrated, service, environment)
         # Signals become exceptions throughout the critical transaction. During
         # rollback ignore repeated termination requests so recovery can finish.
         with termination_guard():
@@ -234,9 +274,10 @@ if __name__ == '__main__':
     parser.add_argument('service', choices=SERVICES)
     parser.add_argument('sha')
     parser.add_argument('archive', type=Path)
+    parser.add_argument('--upload-proxies-file', type=Path)
     args = parser.parse_args()
     try:
-        deploy(args.service, args.sha, args.archive)
+        deploy(args.service, args.sha, args.archive, args.upload_proxies_file)
     except Exception as error:
         # Compose stderr may contain interpolated secrets; do not dump it to CI.
         raise SystemExit(f'Deploy failed: {type(error).__name__}: {error if not isinstance(error, subprocess.CalledProcessError) else "command failed (inspect protected host inventory)"}')

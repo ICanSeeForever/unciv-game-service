@@ -96,14 +96,16 @@ class TransactionTests(unittest.TestCase):
         with patch.object(release.fcntl, 'flock', side_effect=BlockingIOError), patch.object(release.time, 'monotonic', side_effect=[0, 301]):
             with self.assertRaises(TimeoutError): release.acquire_lock(object())
 
-    def scenario(self, failure=None):
+    def scenario(self, failure=None, migration=False):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
-            service = 'unciv-web'
+            service = 'unciv-game-service' if migration else 'unciv-web'
             root = base / 'compose' / service
             root.mkdir(parents=True)
             override = root / 'docker-compose.override.yml'
-            original = {'services': {service: {'image': 'local/unciv-web:replay-old', 'build': {'context': '/var/docker/releases/replay-20261201/web'}, 'environment': {'KEEP': 'yes'}, 'volumes': ['/cache:/cache']}}}
+            original = {'services': {service: {'image': f'local/{service}:replay-old', 'build': {'context': '/var/docker/releases/replay-20261201/web'}, 'environment': {'KEEP': 'yes'}, 'volumes': ['/cache:/cache']}}}
+            if migration:
+                original['services'][service]['environment']['UNCIV_UPLOAD_PROXY'] = 'http://old-proxy'
             override.write_text(json.dumps(original))
             (root / 'docker-compose.yml').write_text('services: {}')
             state = {'image': 'old-id', 'config': None, 'tag': None}
@@ -124,30 +126,30 @@ class TransactionTests(unittest.TestCase):
                     state['image'] = json.loads(config.read_text())['services'][service]['image']
                 return ''
             def verifier(service, image):
-                if failure and image == 'local/unciv-web:git-' + 'b' * 40:
+                if failure and image == f'local/{service}:git-' + 'b' * 40:
                     if failure == 'signal':
                         release.signal.raise_signal(release.signal.SIGTERM)
                     raise RuntimeError('health failed')
                 self.assertEqual(state['image'], image)
-            with patch.object(release, 'COMPOSE_ROOT', base / 'compose'), patch.object(release, 'RELEASE_ROOT', base / 'releases'), patch.object(release, 'LOCK_PATH', base / 'lock'), patch.object(release, 'run', runner), patch.object(release.subprocess, 'run'), patch.object(release, 'health', verifier):
+            with patch.object(release, 'COMPOSE_ROOT', base / 'compose'), patch.object(release, 'RELEASE_ROOT', base / 'releases'), patch.object(release, 'LOCK_PATH', base / 'lock'), patch.object(release, 'run', runner), patch.object(release.subprocess, 'run'), patch.object(release, 'health', verifier), patch.object(release, 'upload_proxy_environment', return_value={'UNCIV_UPLOAD_PROXY': 'http://new-proxy'}):
                 for letter in ('a', 'b'):
                     sha = letter * 40
                     archive = base / (letter + '.tar')
                     with tarfile.open(archive, 'w', format=tarfile.PAX_FORMAT, pax_headers={'comment': sha}) as tar:
                         tar.addfile(tarfile.TarInfo('Dockerfile'))
-                    state['tag'] = 'local/unciv-web:git-' + sha
+                    state['tag'] = f'local/{service}:git-' + sha
                     if letter == 'b' and failure:
                         with self.assertRaises((RuntimeError, InterruptedError)):
-                            release.deploy(service, sha, archive)
+                            release.deploy(service, sha, archive, 'secret.json' if migration and letter == 'b' else None)
                     else:
-                        release.deploy(service, sha, archive)
+                        release.deploy(service, sha, archive, 'secret.json' if migration and letter == 'b' else None)
                 expected = ('a' if failure else 'b') * 40
                 pointer = json.loads((base / 'releases' / service / 'active.json').read_text())
                 self.assertEqual(pointer['sha'], expected)
                 pins = json.loads(override.read_text())['services'][service]
-                self.assertEqual(pins['image'], 'local/unciv-web:git-' + expected)
+                self.assertEqual(pins['image'], f'local/{service}:git-' + expected)
                 self.assertIn(expected, pins['build']['context'])
-                self.assertEqual(pins['environment'], {'KEEP': 'yes'})
+                self.assertEqual(pins['environment'], {'KEEP': 'yes', **({'UNCIV_UPLOAD_PROXY': 'http://old-proxy' if failure else 'http://new-proxy'} if migration else {})})
                 # Normal root Compose and next deploy see the same runtime/pins,
                 # including after rollback config_files points to rollback.json.
                 active = json.loads(Path(state['config']).read_text())
@@ -161,6 +163,23 @@ class TransactionTests(unittest.TestCase):
     def test_two_releases_root_pins_and_drift(self): self.scenario()
     def test_second_release_health_failure_restores_config_pointer_image(self): self.scenario('health')
     def test_sigterm_during_activation_restores_config_pointer_image(self): self.scenario('signal')
+
+    def test_proxy_migration_preserves_pins_and_next_release_invariant(self): self.scenario(migration=True)
+    def test_proxy_migration_failure_restores_old_environment(self): self.scenario('health', migration=True)
+
+    def test_proxy_secret_encoding_and_sanitized_errors(self):
+        data = {'proxies': [
+            {'name': 'Lithium', 'url': 'http://167.172.169.173:8888'},
+            {'name': 'Helium', 'url': 'http://31.56.85.170:25288', 'username': 'u@,:$', 'password': 'p/:,#$'}]}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'secret.json'
+            path.write_text(json.dumps(data))
+            result = release.upload_proxy_environment(path)['UNCIV_UPLOAD_PROXY']
+            self.assertEqual(result, 'http://167.172.169.173:8888,http://u%40%2C%3A%24:p%2F%3A%2C%23%24@31.56.85.170:25288')
+            data['proxies'][1]['url'] = 'http://credential-secret@retired:bad-port'
+            path.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, '^Invalid host upload proxy secret; inspect protected file$'):
+                release.upload_proxy_environment(path)
 
     def test_real_health_propagates_termination_signal(self):
         def runner(*args):

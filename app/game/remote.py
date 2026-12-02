@@ -43,8 +43,8 @@ _HEADERS = {"User-Agent": _UNCIV_UA}
 
 # Форвард-прокси (tinyproxy) для ЗАЛИВКИ (PUT) на uncivserver. Наш боевой IP kingru
 # забанен Cloudflare-WAF на крупных PUT (мелкие проходят), поэтому большие сейвы льём
-# через незабаненный IP (germ/neth). GET не проксируем — там тело мелкое, не режется.
-# Env — список URL через запятую: пробуем по порядку (germ, затем neth-фолбэк), а
+# через доступные Lithium/Helium. GET также использует эту цепочку.
+# Env — список URL через запятую: пробуем по порядку (Lithium, затем Helium-фолбэк), а
 # если ни один не сработал — прямой заход как последний резерв (пройдёт хотя бы мелочь).
 _UPLOAD_PROXIES = [p.strip() for p in (os.getenv("UNCIV_UPLOAD_PROXY") or "").split(",")
                    if p.strip()]
@@ -188,7 +188,7 @@ async def _put_file(host: str, file_name: str, raw: str, *,
             last_exc = exc
             continue
         if proxy:
-            logger.info("PUT %s ok via proxy %s (login %s)", file_name, proxy, login)
+            logger.info("PUT %s ok via proxy #%s (login %s)", file_name, index + 1, login)
         return login
     if last_exc:
         raise last_exc
