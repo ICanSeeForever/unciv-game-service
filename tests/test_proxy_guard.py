@@ -22,6 +22,7 @@ APP = Path(__file__).resolve().parent.parent / "app"
 # иначе это возможный прямой поход на uncivserver мимо проксированного remote.py.
 ALLOWED_HTTP_CLIENTS = {
     "game/remote.py",      # единственная точка общения с uncivserver — проксирована
+    "launchers/custom.py", # exact allowlisted GitHub release JAR, never uncivserver
     "launchers/local.py",  # качает Unciv.jar с GitHub-релизов (не uncivserver)
     "routers/games.py",    # оффсайт-бэкап POST на наш BACKUP_IP-приёмник (не uncivserver)
 }

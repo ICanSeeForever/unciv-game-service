@@ -433,6 +433,9 @@ def load_spectate_backup(backup_file: Path, target_game_id: str) -> str:
 
     def _decode(raw: str, old_id: str) -> dict:
         decompressed = _gzip.decompress(base64.b64decode(raw)).decode('utf-8')
+        from app.game.engines import variant_for_save, record_engine, CUSTOM
+        if variant_for_save(json.loads(decompressed), old_id) == CUSTOM:
+            record_engine(target_game_id, CUSTOM)
         return json.loads(decompressed.replace(old_id, target_game_id))
 
     def _patch_params(d: dict) -> dict:

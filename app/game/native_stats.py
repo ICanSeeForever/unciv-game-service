@@ -44,6 +44,7 @@ _SRC_DIR = Path(__file__).parent / "native_engine"
 _ENGINE_DIR = Path("/tmp/unciv_stat_engine")
 _JAR = settings.unciv_jar_path
 _CP = f"{_JAR}:{_ENGINE_DIR}"
+_ENGINE_VARIANT = "official"
 
 _prep_lock = threading.Lock()
 _ready: bool | None = None  # None = not yet attempted
@@ -259,6 +260,11 @@ def _prepare() -> bool:
                 logger.warning("native stats: Unciv.jar not found at %s", _JAR)
                 _ready = False
                 return _ready
+            if _ENGINE_VARIANT != "official":
+                from app.game.engines import CUSTOM_SHA256
+                from app.services.replay_artifacts import file_digest
+                if file_digest(jar) != CUSTOM_SHA256:
+                    raise RuntimeError("Custom JAR checksum mismatch")
             _ENGINE_DIR.mkdir(parents=True, exist_ok=True)
             # Builtin rulesets (Civ V Vanilla / GnK) live inside the jar.
             jsons_dir = _ENGINE_DIR / "jsons"
@@ -429,6 +435,17 @@ def prewarm() -> None:
 
 
 def compute_income_native(save_string: str) -> dict | None:
+    from app.game.engines import variant_for_save, runtime
+    from app.game.parser import decode_save
+    try:
+        variant = variant_for_save(decode_save(save_string))
+        if variant != _ENGINE_VARIANT:
+            worker = runtime(variant)
+            with worker._compute_lock:
+                return worker._compute_income_native(save_string)
+    except Exception:
+        logger.exception("native stats: engine selection failed (no fallback)")
+        return None
     # Protect temporary save names and revision/cache state for non-replay callers.
     with _compute_lock:
         return _compute_income_native(save_string)
@@ -442,7 +459,7 @@ def _compute_income_native(save_string: str) -> dict | None:
     from app.services.replay_artifacts import engine_revision
     _invalidate_if_jar_changed()
     _invalidate_if_mod_changed()
-    revision = engine_revision()
+    revision = engine_revision(_ENGINE_VARIANT)
     if _rules_revision is not None and revision != _rules_revision:
         with _prep_lock:
             with _daemon_lock:
@@ -452,7 +469,7 @@ def _compute_income_native(save_string: str) -> dict | None:
     if not save_string or not _prepare():
         _ready = None  # transient preparation failure must be retryable
         return None
-    _rules_revision = engine_revision()
+    _rules_revision = engine_revision(_ENGINE_VARIANT)
     from app.game.parser import decode_save, save_identity
     key = _rules_revision + save_identity(decode_save(save_string))
     cached = _cache.get(key)

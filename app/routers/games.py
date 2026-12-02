@@ -1210,6 +1210,7 @@ class StartGameRequest(BaseModel):
     nochecks: bool = False
     noupdate: bool = False
     jar_url: str | None = None
+    engine_variant: str = "official"
     mod_git_url: str | None = None
     # Встроенный базовый ruleset (напр. «Civ V - Gods & Kings»), который надо
     # выложить из jar как мод (иначе форк грузит его без speeds → краш).
@@ -1234,6 +1235,11 @@ class StartGameRequest(BaseModel):
     status_code=202,
 )
 async def start_game(body: StartGameRequest):
+    from app.game.engines import validate_variant
+    try:
+        validate_variant(body.engine_variant, body.jar_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     task = await create_task()
     asyncio.create_task(_run_start_game(task, body))
     return {
@@ -1245,7 +1251,7 @@ async def start_game(body: StartGameRequest):
 async def _run_start_game(task, body: StartGameRequest) -> None:
     import time as _time
     max_attempts = body.max_attempts or settings.max_start_attempts
-    launcher = get_launcher()
+    launcher = get_launcher(body.engine_variant) if body.engine_variant != "official" else get_launcher()
     config = dict(body.config)
 
     # Wait for exclusive slot — task stays pending until no other game is starting
@@ -1256,6 +1262,9 @@ async def _run_start_game(task, body: StartGameRequest) -> None:
         await update_task(task, status=TaskStatus.running)
 
         # Extract inherited rules from the selected jar; SSH update also wipes mods.
+        if body.engine_variant != "official" and not body.noupdate:
+            from app.game.engines import CUSTOM_URL
+            body.jar_url = body.jar_url or CUSTOM_URL
         if not body.noupdate and body.jar_url:
             task.add_log("⬇️ Обновление Unciv.jar...")
             try:
@@ -1313,6 +1322,8 @@ async def _run_start_game(task, body: StartGameRequest) -> None:
                 return
 
             try:
+                from app.game.engines import record_engine
+                record_engine(game_id, body.engine_variant)
                 save = await get_save_dict(game_id)
             except Exception as e:
                 await update_task(task, status=TaskStatus.failed, error=f"Cannot read save: {e}")

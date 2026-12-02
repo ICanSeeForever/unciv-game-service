@@ -14,6 +14,10 @@ from app.launchers.base import GameLauncher
 
 
 class LocalGameLauncher(GameLauncher):
+    @property
+    def jar_path(self) -> str:
+        return settings.unciv_jar_path
+
     async def update(self, jar_url: str) -> None:
         """Скачать zip из jar_url и распаковать Unciv.jar.
 
@@ -23,7 +27,7 @@ class LocalGameLauncher(GameLauncher):
         актуальной джарке мгновенны, а медленная закачка с GitHub не держит
         эксклюзивный старт-lock и не блокирует создание игр.
         """
-        jar_path = Path(settings.unciv_jar_path)
+        jar_path = Path(self.jar_path)
         marker = Path(settings.civ_path) / ".unciv_jar_version"
         if jar_path.exists() and marker.exists():
             try:
@@ -65,7 +69,7 @@ class LocalGameLauncher(GameLauncher):
         repo_name = repo_url.removesuffix(".git").rstrip("/").rsplit("/", 1)[-1]
         mod_name = repo_name.replace("-", " ")
 
-        mods_dir = Path(settings.unciv_jar_path).parent / "mods"
+        mods_dir = Path(self.jar_path).parent / "mods"
         # Полностью чистим mods: в игре ровно один рулсет-мод, чтобы рулсеты от
         # прошлых игр (в т.ч. другого типа — G&K) не подмешивались.
         if mods_dir.exists():
@@ -113,7 +117,7 @@ class LocalGameLauncher(GameLauncher):
         ``ruleset.speeds.first()``. Поэтому выкладываем ``jsons/`` прямо из jar
         (версии совпадают). Мод-папка при этом не нужна — чистим mods.
         """
-        jar_dir = Path(settings.unciv_jar_path).parent
+        jar_dir = Path(self.jar_path).parent
         mods_dir = jar_dir / "mods"
         if mods_dir.exists():
             shutil.rmtree(mods_dir)
@@ -122,12 +126,12 @@ class LocalGameLauncher(GameLauncher):
 
     def _extract_builtin_jsons(self) -> None:
         """Refresh defaults from the selected jar without touching installed mods."""
-        jar_dir = Path(settings.unciv_jar_path).parent
+        jar_dir = Path(self.jar_path).parent
         jsons_dir = jar_dir / "jsons"
         if jsons_dir.exists():
             shutil.rmtree(jsons_dir)
         count = 0
-        with zipfile.ZipFile(settings.unciv_jar_path) as z:
+        with zipfile.ZipFile(self.jar_path) as z:
             for entry in z.namelist():
                 if entry.startswith("jsons/") and not entry.endswith("/"):
                     dst = jar_dir / entry
@@ -140,10 +144,10 @@ class LocalGameLauncher(GameLauncher):
 
     async def launch(self, config: dict) -> str:
         cfg_path = self._write_config_tmp(config)
-        jar_dir = str(Path(settings.unciv_jar_path).parent)
+        jar_dir = str(Path(self.jar_path).parent)
         try:
             proc = await asyncio.create_subprocess_exec(
-                "java", "-jar", settings.unciv_jar_path,
+                "java", "-jar", self.jar_path,
                 f"--creategame={cfg_path}",
                 cwd=jar_dir,
                 stdout=asyncio.subprocess.PIPE,

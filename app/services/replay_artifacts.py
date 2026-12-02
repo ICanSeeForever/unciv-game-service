@@ -82,10 +82,11 @@ def file_digest(path: Path) -> str:
     return _hash_file(path)
 
 
-def engine_revision() -> str:
+def engine_revision(engine_variant="official") -> str:
     """Hash the actual selected rules, wrappers and JAR, not gzip timestamps."""
-    from app.game import native_stats as ns
-    h = hashlib.sha256(SCHEMA.encode())
+    from app.game.engines import runtime
+    ns = runtime(engine_variant)
+    h = hashlib.sha256((SCHEMA + ":" + engine_variant).encode())
     jar = Path(ns._JAR)
     h.update((file_digest(jar) if jar.is_file() else 'missing-jar').encode())
     for wrapper in sorted(ns._SRC_DIR.glob('*.java')):

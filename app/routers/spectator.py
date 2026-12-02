@@ -1120,7 +1120,8 @@ def _build_state(save: dict, game_id: str, *, expose_player_id: bool = False,
     # валидную ТОЛЬКО для входа движка (на отдаваемые данные не влияет).
     save = copy.deepcopy(save)
     native_save = copy.deepcopy(save)
-    if include_native:
+    from app.game.engines import variant_for_save
+    if include_native and variant_for_save(native_save) == "official":
         _remap_speed_for_engine(native_save)
     # Encode the ORIGINAL save for the native engine (it reads/migrates its own boxed
     # format), then normalise boxed primitives in place for the Python denormalizers.
@@ -1373,13 +1374,21 @@ async def _artifact_state(save, game_id, *, part="full", snapshot_id=None,
     digest = await io_lane.run(save_identity, save)
     if snapshot_id and snapshot_id != digest:
         raise HTTPException(status_code=409, detail="Snapshot changed; reload scene")
-    revision = await io_lane.run(engine_revision)
+    from app.game.engines import variant_for_save
+    try:
+        variant = await io_lane.run(variant_for_save, save, game_id)
+    except (ValueError, KeyError, OSError) as exc:
+        raise HTTPException(status_code=503, detail=f"Replay engine unavailable: {exc}")
+    # Ensure native dispatch also receives UUID when legacy projection omitted it.
+    if not save.get("gameId") and game_id:
+        save = dict(save, gameId=game_id)
+    revision = await io_lane.run(engine_revision, variant) if variant != "official" else await io_lane.run(engine_revision)
     def build():
         result = _build_state(save, "", include_native=part == "full", personalize=False)
         result.update(snapshotId=digest, artifactRevision=revision)
         # A first preparation may install a ruleset. Never persist under its old
         # fingerprint; the next request will retry against the installed revision.
-        if part == "full" and engine_revision() != revision:
+        if part == "full" and (engine_revision(variant) if variant != "official" else engine_revision()) != revision:
             result["nativeStatus"] = "unavailable"
         return result
     state = await artifacts.get(f"{SCHEMA}:{digest}:{revision}:{part}", build,
