@@ -17,7 +17,7 @@ from app.config import settings
 
 OFFICIAL = 'official'
 CUSTOM = 'custom-5.0.4'
-CUSTOM_SHA256 = '7d844dff678be56d26e638496834114e1fc83c9e2c4e6d553a441af0f7c16f1c'
+CUSTOM_SHA256 = '2a8675236d1f8980268d407d5b9f6adcfaaef6018508315216c629ec7658d8a3'
 CUSTOM_URL = 'https://github.com/ICanSeeForever/Unciv/releases/download/5.0.4-custom/UncivCustom.jar'
 _lock = threading.Lock()
 _runtimes = {}

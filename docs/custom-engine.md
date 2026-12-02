@@ -9,7 +9,7 @@ or must equal:
 https://github.com/ICanSeeForever/Unciv/releases/download/5.0.4-custom/UncivCustom.jar
 
 This is a **direct JAR**, not a distribution ZIP. Downloads and launches verify
-SHA256 `7d844dff678be56d26e638496834114e1fc83c9e2c4e6d553a441af0f7c16f1c`.
+SHA256 `2a8675236d1f8980268d407d5b9f6adcfaaef6018508315216c629ec7658d8a3`.
 `noupdate=true` requires an already installed valid custom JAR. Failed custom
 preparation never launches the official jar.
 
@@ -65,3 +65,11 @@ The pinned custom JAR's `com.unciv.json.UncivJsonKt.json()` bytecode enables
 `setIgnoreUnknownFields(true)` itself; wrappers keep using the native loader
 without stripping custom fields. Reproduce using `scripts/smoke_custom_engine.py`
 with local JARs and a local archive. Fixture saves are not committed.
+
+### Replacement asset (2026-12-02 10:12 UTC)
+
+Release asset 821676894 replaced the earlier JAR under the same URL.
+The current pin was verified against downloaded bytes and GitHub asset digest.
+Replacing assets in-place requires updating this pin and releasing game-service;
+prefer a distinct release tag for future incompatible custom builds.
+The real-JAR smoke above describes the original asset, not this replacement.
