@@ -255,3 +255,21 @@ zero totals with this flag are partial data, not proof of zero production.
 A cutoff is the first **observed** loss; sub-turn changes not captured by an
 archive cannot be reconstructed. As with deaths, a same-turn restart retaining
 the same gameId cannot be distinguished without additional metadata.
+
+### External upload deadlines
+
+`remote.put_file` (both save and preview, official and custom engines) has a
+**45-second total deadline**, below core's 60-second upload request timeout.
+The configured `UNCIV_UPLOAD_PROXY` chain still runs in order, then direct.
+Each egress receives an equal share of the remaining wall-clock budget, including
+all credential attempts, redirects and client cleanup; stalled proxies cannot
+consume the direct fallback's share. HTTPX also uses 3s connect/pool and 10s
+read/write inactivity limits. Expiry cancels the active request and raises
+`httpx.TimeoutException`; no background upload is deliberately left running.
+Cancellation cannot undo a write already accepted by the external server.
+Caller → Spectator → fallback UUID authentication is unchanged; rejected
+credentials are not retried on other egresses. GET behavior is unchanged.
+The deadline is per file, not a transaction spanning save and preview, and does
+not include optional pre-upload backup/GET work.
+
+Offline verification: `python3 -m pytest -q tests/test_remote_upload.py tests/test_proxy_guard.py`.

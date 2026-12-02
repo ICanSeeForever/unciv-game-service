@@ -18,6 +18,7 @@ no registered password OR the supplied password matches. So:
 All content is passed through verbatim as the on-disk format (base64+gzip text);
 callers decode/encode with app.game.parser.
 """
+import asyncio
 import base64
 import gzip
 import json
@@ -49,7 +50,10 @@ _UPLOAD_PROXIES = [p.strip() for p in (os.getenv("UNCIV_UPLOAD_PROXY") or "").sp
                    if p.strip()]
 
 _GET_TIMEOUT = httpx.Timeout(30.0)
-_PUT_TIMEOUT = httpx.Timeout(60.0)
+# One upload must finish before core's 60s request deadline. HTTPX phase
+# timeouts alone do not bound slow streaming, redirects, or auth retries.
+_PUT_TOTAL_TIMEOUT = 45.0
+_PUT_TIMEOUT = httpx.Timeout(connect=3.0, read=10.0, write=10.0, pool=3.0)
 
 
 def _egress_transports() -> list[str | None]:
@@ -127,7 +131,24 @@ async def put_file(host: str, file_name: str, raw: str, *,
     3. a throwaway UUID (UncivServer accepts unknown userIds on write).
 
     Returns the login that succeeded. Raises the last HTTP error if all fail.
+    All transports/auth attempts share a 45s deadline; each transport receives
+    a fair share of the remaining budget so stalled proxies cannot starve direct.
     """
+    try:
+        return await asyncio.wait_for(
+            _put_file(host, file_name, raw, uid=uid, password=password),
+            timeout=_PUT_TOTAL_TIMEOUT,
+        )
+    except asyncio.TimeoutError as exc:
+        raise httpx.TimeoutException(
+            f"PUT {_files_url(host, file_name)}: total upload deadline exceeded",
+            request=httpx.Request("PUT", _files_url(host, file_name)),
+        ) from exc
+
+
+async def _put_file(host: str, file_name: str, raw: str, *,
+                    uid: str | None, password: str | None) -> str:
+    deadline = asyncio.get_running_loop().time() + _PUT_TOTAL_TIMEOUT
     candidates: list[tuple[str, str]] = []
     if uid:
         candidates.append((uid, password or ""))
@@ -141,42 +162,62 @@ async def put_file(host: str, file_name: str, raw: str, *,
     body = raw.encode("utf-8")
     last_exc: Exception | None = None
 
-    # Транспорты для заливки: каждый прокси по порядку, затем прямой (последний резерв).
     transports = _egress_transports()
-
-    # К следующему транспорту переходим ТОЛЬКО если текущий не достучался до origin
-    # (прокси лёг/таймаут). Если origin ответил, но отверг ВСЕ креды (4xx) — это
-    # окончательный вердикт авторизации, одинаковый через любой egress; долбить
-    # другие транспорты бессмысленно, а прямой на крупном теле ещё и виснет на WAF.
-    for proxy in transports:
-        origin_reached = False
+    for index, proxy in enumerate(transports):
+        # Reserve time for every later egress, including direct. This wall-clock
+        # slice includes client setup/cleanup, redirects and all auth candidates.
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise asyncio.TimeoutError()
         try:
-            async with httpx.AsyncClient(timeout=_PUT_TIMEOUT, follow_redirects=True,
-                                         headers=_HEADERS, proxy=proxy) as c:
-                for login, pw in candidates:
-                    try:
-                        resp = await c.put(url, content=body, auth=(login, pw))
-                    except httpx.HTTPError as e:
-                        # транспортная ошибка (прокси недоступен/таймаут) → следующий транспорт
-                        last_exc = e
-                        break
-                    origin_reached = True
-                    if resp.status_code < 400:
-                        if proxy:
-                            logger.info("PUT %s ok via proxy %s (login %s)",
-                                        file_name, proxy, login)
-                        return login
-                    last_exc = httpx.HTTPStatusError(
-                        f"PUT {url} -> {resp.status_code}", request=resp.request,
-                        response=resp)
-                    # 401/403 → следующий креденшл на том же транспорте
-        except httpx.HTTPError as e:
-            # не удалось поднять клиент/достучаться до прокси → следующий транспорт
-            last_exc = e
+            login = await asyncio.wait_for(
+                _put_transport(url, body, candidates, proxy),
+                timeout=remaining / (len(transports) - index),
+            )
+        except asyncio.TimeoutError:
+            last_exc = httpx.TimeoutException(
+                f"PUT {url}: transport deadline exceeded",
+                request=httpx.Request("PUT", url),
+            )
             continue
-        if origin_reached:
-            # origin отозвался и отверг все креды — дальше пробовать нечего
-            break
+        except httpx.HTTPStatusError:
+            # Origin rejected credentials: preserve the final auth verdict,
+            # do not retry the same credentials via another egress.
+            raise
+        except httpx.HTTPError as exc:
+            last_exc = exc
+            continue
+        if proxy:
+            logger.info("PUT %s ok via proxy %s (login %s)", file_name, proxy, login)
+        return login
+    if last_exc:
+        raise last_exc
+    raise RuntimeError(f"PUT {url}: no auth candidates")
+
+
+async def _put_transport(url: str, body: bytes,
+                         candidates: list[tuple[str, str]], proxy: str | None) -> str:
+    last_exc: httpx.HTTPError | None = None
+    origin_reached = False
+    async with httpx.AsyncClient(timeout=_PUT_TIMEOUT, follow_redirects=True,
+                                 headers=_HEADERS, proxy=proxy) as c:
+        for login, pw in candidates:
+            try:
+                resp = await c.put(url, content=body, auth=(login, pw))
+            except httpx.HTTPError as exc:
+                # Preserve the old behavior after an origin response: do not
+                # move to another egress even if a later auth attempt times out.
+                if origin_reached:
+                    assert last_exc is not None
+                    raise last_exc from exc
+                raise
+            origin_reached = True
+            if resp.status_code < 400:
+                return login
+            last_exc = httpx.HTTPStatusError(
+                f"PUT {url} -> {resp.status_code}", request=resp.request,
+                response=resp,
+            )
     if last_exc:
         raise last_exc
     raise RuntimeError(f"PUT {url}: no auth candidates")
