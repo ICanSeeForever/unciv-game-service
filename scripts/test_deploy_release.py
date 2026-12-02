@@ -162,4 +162,17 @@ class TransactionTests(unittest.TestCase):
     def test_second_release_health_failure_restores_config_pointer_image(self): self.scenario('health')
     def test_sigterm_during_activation_restores_config_pointer_image(self): self.scenario('signal')
 
+    def test_real_health_propagates_termination_signal(self):
+        def runner(*args):
+            release.signal.raise_signal(release.signal.SIGTERM)
+            self.fail('termination signal was swallowed')
+        with release.termination_guard():
+            with self.assertRaises(InterruptedError):
+                release.health('unciv-web', 'image', runner=runner, delay=0)
+
+    def test_outer_timeout_exceeds_compose_kill_grace(self):
+        with patch.object(release.subprocess, 'check_output', return_value='ok') as call:
+            release.run('timeout', '--kill-after=10', '180', 'docker', 'compose')
+        self.assertGreater(call.call_args.kwargs['timeout'], 180 + 10)
+
 if __name__ == '__main__': unittest.main()

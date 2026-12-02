@@ -21,7 +21,7 @@ LOCK_PATH = Path('/var/lock/unciv-actions-release.lock')
 SERVICES = {'unciv-core-service': 8087, 'unciv-game-service': 8085, 'unciv-web': 8089}
 
 def run(*args, cwd=None):
-    return subprocess.check_output(args, cwd=cwd, text=True, stderr=subprocess.PIPE, timeout=180)
+    return subprocess.check_output(args, cwd=cwd, text=True, stderr=subprocess.PIPE, timeout=210)
 
 def write(path, obj):
     temporary = path.with_name(path.name + '.tmp')
@@ -105,6 +105,8 @@ def health(service, expected_image, runner=run, attempts=60, delay=2):
                 with urllib.request.urlopen(f'http://127.0.0.1:{SERVICES[service]}{route}', timeout=3) as response:
                     if response.status == 200:
                         return
+        except InterruptedError:
+            raise
         except Exception:
             pass
         time.sleep(delay)
