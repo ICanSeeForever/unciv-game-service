@@ -437,9 +437,7 @@ def load_spectate_backup(backup_file: Path, target_game_id: str) -> str:
 
     def _patch_params(d: dict) -> dict:
         params = d.setdefault("gameParameters", {})
-        params["speed"] = "Solo-iron"
         params["anyoneCanSpectate"] = True
-        params["baseRuleset"] = "RekMOD iron"
         return d
 
     with tempfile.TemporaryDirectory() as tmp_dir:

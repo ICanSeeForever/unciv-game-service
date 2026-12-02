@@ -2,6 +2,7 @@
 import asyncio
 import io
 import os
+import re
 import shutil
 import zipfile
 from pathlib import Path
@@ -61,7 +62,7 @@ class LocalGameLauncher(GameLauncher):
         repo_url = parts[0].rstrip("/") + ".git"
         branch = parts[1] if len(parts) > 1 else "main"
 
-        repo_name = repo_url.rstrip(".git").rstrip("/").rsplit("/", 1)[-1]
+        repo_name = repo_url.removesuffix(".git").rstrip("/").rsplit("/", 1)[-1]
         mod_name = repo_name.replace("-", " ")
 
         mods_dir = Path(settings.unciv_jar_path).parent / "mods"
@@ -71,16 +72,37 @@ class LocalGameLauncher(GameLauncher):
             shutil.rmtree(mods_dir)
         mods_dir.mkdir(parents=True, exist_ok=True)
         mod_dir = mods_dir / mod_name
-        proc = await asyncio.create_subprocess_exec(
-            "git", "clone", "--branch", branch, "--depth", "1",
-            repo_url, str(mod_dir),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        stdout, _ = await proc.communicate()
-        print(f"Mod clone ({mod_name}): {stdout.decode('utf-8', errors='replace').strip()}")
-        if proc.returncode != 0:
-            raise RuntimeError(f"git clone failed:\n{stdout.decode('utf-8', errors='replace')}")
+        # Git --branch does not accept a commit SHA. Fetch pinned revisions
+        # explicitly so creation uses the same ruleset as metadata/replays.
+        if re.fullmatch(r"[0-9a-fA-F]{40}", branch):
+            commands = [
+                ["git", "init", str(mod_dir)],
+                ["git", "-C", str(mod_dir), "fetch", "--depth", "1", repo_url, branch],
+                ["git", "-C", str(mod_dir), "checkout", "--detach", "FETCH_HEAD"],
+            ]
+        else:
+            commands = [["git", "clone", "--branch", branch, "--depth", "1",
+                         repo_url, str(mod_dir)]]
+        for command in commands:
+            proc = await asyncio.create_subprocess_exec(
+                *command, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            stdout, _ = await proc.communicate()
+            output = stdout.decode("utf-8", errors="replace").strip()
+            print(f"Mod install ({mod_name}): {output}")
+            if proc.returncode != 0:
+                raise RuntimeError(f"git mod installation failed:\n{output}")
+
+        # Mods may inherit speeds and other omitted tables from built-in rulesets.
+        self._extract_builtin_jsons()
+        await self._publish_mod(mod_dir)
+
+    async def _publish_mod(self, mod_dir: Path) -> None:
+        """Publish only a complete clone and retain it for later classic replays."""
+        (mod_dir / ".unciv-mod-ready").touch()
+        from app.game.native_stats import sync_live_mod_snapshots
+        await asyncio.to_thread(sync_live_mod_snapshots)
 
     async def prepare_builtin_ruleset(self) -> None:
         """Подготовить игру на встроенном базовом рулсете (Vanilla / G&K) — без мода.
@@ -96,6 +118,11 @@ class LocalGameLauncher(GameLauncher):
         if mods_dir.exists():
             shutil.rmtree(mods_dir)
         mods_dir.mkdir(parents=True, exist_ok=True)
+        self._extract_builtin_jsons()
+
+    def _extract_builtin_jsons(self) -> None:
+        """Refresh defaults from the selected jar without touching installed mods."""
+        jar_dir = Path(settings.unciv_jar_path).parent
         jsons_dir = jar_dir / "jsons"
         if jsons_dir.exists():
             shutil.rmtree(jsons_dir)

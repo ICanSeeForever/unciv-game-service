@@ -1,5 +1,8 @@
 # Replay artifact pipeline (2026-12-01)
 
+> Full baseline restoration follow-up: [full-baseline-recovery.md](full-baseline-recovery.md).
+> It supersedes the original selective-copy omissions below; replay behavior remains intact.
+
 ## Baseline and preserved fixes
 
 Branch built from origin/main ec03a84d1c031e0503373636515febdcbebca40d.

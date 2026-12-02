@@ -196,3 +196,62 @@ http://unciv-game-service:8080
 ## License
 
 MIT
+
+## Replay rulesets
+
+The headless statistics engine supports `RekMOD iron` and the original `RekMOD`
+independently. Creation fresh-clones the configured branch on every start (classic:
+`https://github.com/ravignir/RekMOD/tree/master`), including with `noupdate` (that
+flag only skips the jar update). Jar updates happen before mod installation and
+builtin JSON extraction, so classic inherits standard speeds from the selected jar.
+
+Replay statistics prefer the live clone of each ruleset. Local creation publishes a
+completion marker and eagerly snapshots the mod before another start can remove it. Changes to any JSON rules
+table invalidate the daemon and computed-stat cache. Switching game types retains
+already installed replay rulesets. Classic need not provide `Speeds.json`; its
+standard speeds must never be remapped to iron speeds. Spectator backup exports
+preserve the original ruleset and speed.
+
+The snapshot under `app/game/native_engine/mods/RekMOD` (source commit in
+`SOURCE.md`) is an offline/cold replay fallback, not a game-creation pin. To refresh
+that fallback, replace its JSON from upstream, update SOURCE.md, and validate a
+read-only classic save. Live changes are picked up without replacing this bundle.
+
+### Accumulated replay rankings
+
+`GET /spectator/games/{name}/accumulated?turn=current|N&snap=INDEX&rfile=FILE`
+uses the same access gate and selection precedence as spectator `/state`
+(`rfile`, then `current`, then `snap`, then legacy turn). The core spectator
+catch-all authorizes it exactly like `/deaths`; the response contains no player
+IDs or nicknames.
+
+Response: `{turn, civs: {[civName]: {totals, firstIncludedTurn,
+lastIncludedTurn, cutoffTurn, reason, incomplete}}, incomplete}`.
+`totals` always has all ten integer keys: `Score`, `Population`, `Growth`,
+`Production`, `Gold`, `Territory`, `Force`, `Happiness`, `Technologies`, `Culture`.
+These are raw sums of `statsHistory` entries, with **no scaling or rounding**.
+History indices are not shifted; normally a save at turn 105 includes history
+through 104. `lastIncludedTurn` reports the actual last history key included.
+
+Eligibility is Human + owns a city with `isOriginalCapital` and `foundingCiv`
+equal to the civilization. A pre-settlement start does not trigger elimination;
+once eligibility has first been observed, the first observed loss permanently
+stops counting, even after recapture or return to Human. Pre-settlement history
+(including key 0) is included once the civilization becomes eligible.
+`cutoffTurn` is the **first excluded save turn**, not the last included history
+turn. Reasons: `not_human`, `original_capital_lost`, `civilization_missing`, or
+null. A civilization never observed Human is omitted.
+
+Both main and rotation archives establish this timeline, only up to the selected
+snapshot. Histories are deduplicated by turn (latest observed value wins), and
+future history keys are ignored. Decreasing save turn or changed gameId resets
+the branch, its sums and its eligibility cutoffs. No old branch carries over.
+The archive frame cache is keyed by path, nanosecond mtime and size.
+
+`incomplete` flags missing/unreadable timeline frames, gaps between observed
+turns, a timeline starting after turn 1, missing history keys through the last
+expected completed turn, or missing metrics. Missing metrics are not synthesized;
+zero totals with this flag are partial data, not proof of zero production.
+A cutoff is the first **observed** loss; sub-turn changes not captured by an
+archive cannot be reconstructed. As with deaths, a same-turn restart retaining
+the same gameId cannot be distinguished without additional metadata.

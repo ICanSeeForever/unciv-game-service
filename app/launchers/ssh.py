@@ -1,5 +1,7 @@
 """SSH game launcher — runs Unciv.jar on a remote host via asyncssh."""
 import json
+import re
+import shlex
 
 import asyncssh
 
@@ -63,12 +65,17 @@ class SSHGameLauncher(GameLauncher):
                 self._sudo(f"rm -rf '{work_dir}/mods/{mod_name}' && mkdir -p '{work_dir}/mods/{mod_name}'"),
                 check=True,
             )
+            if re.fullmatch(r"[0-9a-fA-F]{40}", branch):
+                install = (f"git init . && git fetch --depth 1 {shlex.quote(base_url + '.git')} "
+                           f"{shlex.quote(branch)} && git checkout --detach FETCH_HEAD")
+            else:
+                install = (f"git clone --branch {shlex.quote(branch)} --depth 1 "
+                           f"{shlex.quote(base_url + '.git')} .")
             await conn.run(
-                self._sudo(
-                    f"sh -c 'cd \"{work_dir}/mods/{mod_name}\" "
-                    f"&& git clone --branch {branch} --depth 1 {base_url}.git . "
-                    f"&& rm -rf .git'"
-                ),
+                self._sudo(f"cd {shlex.quote(work_dir + '/mods/' + mod_name)} && "
+                           f"{install} && rm -rf .git && "
+                           f"cd {shlex.quote(work_dir)} && "
+                           f"unzip -o {shlex.quote(settings.ssh_unciv_jar_path)} 'jsons/*'"),
                 check=True,
             )
 

@@ -29,3 +29,19 @@ class ReplayModInstallTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_cold_replay_uses_bundled_rules_without_network(tmp_path, monkeypatch):
+    source = tmp_path / 'source'
+    for mod in n._MOD_NAMES:
+        folder = source / 'mods' / mod / 'jsons'
+        folder.mkdir(parents=True)
+        (folder / 'Nations.json').write_text(mod)
+    monkeypatch.setattr(n, '_SRC_DIR', source)
+    monkeypatch.setattr(n, '_ENGINE_DIR', tmp_path / 'engine')
+    monkeypatch.setattr(n, '_LIVE_MODS_DIR', tmp_path / 'missing-live')
+    with patch.object(n, '_clone_engine_mod', side_effect=AssertionError('network on replay path')) as clone:
+        n._install_engine_mod()
+        clone.assert_not_called()
+    for mod in n._MOD_NAMES:
+        assert (n._ENGINE_DIR / 'mods' / mod / 'jsons' / 'Nations.json').read_text() == mod

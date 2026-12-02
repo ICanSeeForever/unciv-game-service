@@ -131,6 +131,7 @@ async def game_info(
 
     return {
         "game_id": game_id,
+        "map_parameters": (save.get("tileMap") or {}).get("mapParameters") or {},
         "current_player": save.get("currentPlayer"),
         "turns": save.get("turns") or 0,
         "created_at": created_at,
@@ -1016,8 +1017,7 @@ class SpectateRequest(BaseModel):
     summary="Load backup as a spectate game",
     description=(
         "Extracts a `.tar.gz` backup from the server's backup directory, "
-        "patches it for spectating (`anyoneCanSpectate=True`, `speed=Solo-iron`, "
-        "`baseRuleset=RekMOD iron`), zeroes all non-Spectator player IDs, "
+        "patches it for spectating (`anyoneCanSpectate=True`, preserving speed and ruleset), zeroes all non-Spectator player IDs, "
         "and writes the result to `MultiplayerFiles/{game_id}`. "
         "`backup_name` is the filename within the backup directory. "
         "Optional `subdirectory` appends a subfolder (e.g. measurement name). "
@@ -1255,6 +1255,16 @@ async def _run_start_game(task, body: StartGameRequest) -> None:
 
         await update_task(task, status=TaskStatus.running)
 
+        # Extract inherited rules from the selected jar; SSH update also wipes mods.
+        if not body.noupdate and body.jar_url:
+            task.add_log("⬇️ Обновление Unciv.jar...")
+            try:
+                await launcher.update(body.jar_url)
+                task.add_log("✅ Unciv.jar обновлён.")
+            except Exception as e:
+                await update_task(task, status=TaskStatus.failed, error=f"Ошибка обновления jar: {e}")
+                return
+
         if body.mod_git_url:
             task.add_log("⬇️ Обновление мода...")
             try:
@@ -1272,15 +1282,6 @@ async def _run_start_game(task, body: StartGameRequest) -> None:
                 task.add_log("✅ Рулсет подготовлен.")
             except Exception as e:
                 await update_task(task, status=TaskStatus.failed, error=f"Ошибка подготовки рулсета: {e}")
-                return
-
-        if not body.noupdate and body.jar_url:
-            task.add_log("⬇️ Обновление Unciv.jar...")
-            try:
-                await launcher.update(body.jar_url)
-                task.add_log("✅ Unciv.jar обновлён.")
-            except Exception as e:
-                await update_task(task, status=TaskStatus.failed, error=f"Ошибка обновления jar: {e}")
                 return
 
         last_issues: list[str] = []
@@ -1467,6 +1468,7 @@ def _extract_snapshot(save: dict) -> dict:
 
     return {
         "turns": int(save.get("turns") or 0),
+        "map_parameters": (save.get("tileMap") or {}).get("mapParameters") or {},
         "human_nations": human_nations,
         "tech_by_nation": tech_by_nation,
         "policies_by_nation": policies_by_nation,
