@@ -1,0 +1,93 @@
+import copy
+import unittest
+from unittest.mock import patch
+import json
+from pathlib import Path
+import subprocess
+import tarfile
+import tempfile
+import deploy_release as release
+from deploy_release import activate, migrate_override
+
+class ReleaseTests(unittest.TestCase):
+    def test_only_emergency_pins_removed(self):
+        original = {'services': {'unciv-game-service': {
+            'build': {'context': '/var/docker/releases/replay-20261201/game-sha', 'args': {'MODE': 'prod'}},
+            'image': 'local/unciv-game-service:replay-sha',
+            'environment': {'REPLAY_CACHE_DIR': '/data/replay-cache', 'UNCIV_UPLOAD_PROXY': 'keep'},
+            'volumes': ['/cache:/data/replay-cache'], 'ports': ['8085:8080']},
+            'other': {'image': 'untouched'}}, 'networks': {'shared': {'external': True}}}
+        before = copy.deepcopy(original)
+        result = migrate_override(original, 'unciv-game-service')
+        expected = copy.deepcopy(original)
+        del expected['services']['unciv-game-service']['build']['context']
+        del expected['services']['unciv-game-service']['image']
+        self.assertEqual(result, expected)
+        self.assertEqual(original, before)
+        self.assertEqual(migrate_override(result, 'unciv-game-service'), result)
+
+    def test_empty_pin_cleanup_and_unknown_override_rejected(self):
+        result = migrate_override({'services': {'unciv-web': {'build': {'context': '/var/docker/releases/replay-20261201/web'}, 'image': 'local/unciv-web:replay-abc'}}}, 'unciv-web')
+        self.assertEqual(result, {'services': {'unciv-web': {}}})
+        with self.assertRaises(ValueError):
+            migrate_override({'services': {'unciv-web': {'image': 'custom:operator'}}}, 'unciv-web')
+
+    def test_failed_health_rolls_back_exact_image_and_verifies(self):
+        events = []
+        def compose(*args): events.append(args)
+        def verify(service, image):
+            events.append(('verify', image))
+            if image == 'new': raise RuntimeError('unhealthy')
+        with self.assertRaisesRegex(RuntimeError, 'unhealthy'):
+            activate(compose, 'candidate', 'saved', 'unciv-web', 'new', 'old-id', verify)
+        self.assertEqual(events, [('candidate', 'up', '-d', '--no-build', '--no-deps', 'unciv-web'), ('verify', 'new'), ('saved', 'up', '-d', '--no-build', '--no-deps', 'unciv-web'), ('verify', 'old-id')])
+
+    def test_failed_recreate_also_rolls_back(self):
+        events = []
+        def compose(config, *args):
+            events.append(config)
+            if config == 'candidate': raise RuntimeError('recreate')
+        with self.assertRaisesRegex(RuntimeError, 'recreate'):
+            activate(compose, 'candidate', 'rollback', 'unciv-web', 'new', 'old', lambda *args: events.append(args))
+        self.assertEqual(events, ['candidate', 'rollback', ('unciv-web', 'old')])
+
+    def test_build_failure_preserves_running_service_and_override(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            service = 'unciv-game-service'
+            root = base / 'compose' / service
+            root.mkdir(parents=True)
+            original = json.dumps({'services': {service: {'image': 'local/unciv-game-service:replay-old', 'environment': {'REPLAY_CACHE_DIR': '/cache'}}}})
+            (root / 'docker-compose.override.yml').write_text(original)
+            (root / 'docker-compose.yml').write_text('services: {}')
+            (root / '.env').write_text('PRIVATE=retained')
+            archive = base / 'source.tar'
+            sha = 'a' * 40
+            with tarfile.open(archive, 'w', format=tarfile.PAX_FORMAT, pax_headers={'comment': sha}) as tar:
+                tar.addfile(tarfile.TarInfo('Dockerfile'))
+            commands = []
+            def runner(*args, **kwargs):
+                commands.append(args)
+                if args[:2] == ('docker', 'inspect'):
+                    return json.dumps([{'Image': 'old-image-id', 'Config': {'Labels': {'com.docker.compose.project': service}}}])
+                if args[:3] == ('docker', 'compose', 'config'):
+                    return json.dumps({'services': {service: {'build': {'context': '/old'}, 'image': 'old-tag'}}})
+                if args[0] == 'timeout':
+                    raise subprocess.CalledProcessError(1, args)
+                return ''
+            with patch.object(release, 'COMPOSE_ROOT', base / 'compose'), patch.object(release, 'RELEASE_ROOT', base / 'releases'), patch.object(release, 'LOCK_PATH', base / 'lock'), patch.object(release, 'run', runner):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    release.deploy(service, sha, archive)
+            self.assertEqual((root / 'docker-compose.override.yml').read_text(), original)
+            self.assertFalse(any('up' in command or 'reset' in command or 'down' in command for command in commands))
+            backups = list((base / 'releases').glob('*/*/rollback.json'))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(json.loads(backups[0].read_text())['services'][service]['image'], 'old-image-id')
+            self.assertEqual((backups[0].parent / '.env.before').read_text(), 'PRIVATE=retained')
+
+    def test_success_never_runs_rollback(self):
+        events = []
+        activate(lambda *args: events.append(args), 'new', 'old', 'unciv-web', 'new-id', 'old-id', lambda *args: None)
+        self.assertEqual(len(events), 1)
+
+if __name__ == '__main__': unittest.main()

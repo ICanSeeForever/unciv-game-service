@@ -3,29 +3,46 @@ name: Deploy
 on:
   push:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Do not interrupt a deployment in its rollback/verification section.
+concurrency:
+  group: production-release
+  cancel-in-progress: false
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-
-      - name: Deploy to server
+        with:
+          ref: ${{ github.sha }}
+      - name: Test release safety
+        run: python3 -m unittest discover -s scripts -p test_deploy_release.py -v
+      - name: Archive exact triggering commit
+        run: git archive --format=tar --output=release.tar "$GITHUB_SHA"
+      - name: Upload source archive
+        uses: appleboy/scp-action@v1
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_KEY }}
+          source: release.tar
+          target: /tmp/unciv-actions/unciv-game-service/${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Build, activate, verify (automatic rollback on failure)
         uses: appleboy/ssh-action@v1
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_KEY }}
+          command_timeout: 55m
           script: |
-            set -e
-            cd /var/docker/compose/unciv-game-service
-            git fetch origin && git reset --hard origin/main
-            # Cached build (reuses the heavy pip/daemon layers) so the 2GB box doesn't
-            # OOM on deploy; build first, then recreate the container in place so the
-            # old backend keeps serving during the build and a failed build leaves it up.
-            sudo docker compose build
-            # down перед up: избегаем конфликта имени контейнера при пересоздании.
-            # Образ собран при живом старом контейнере; при провале build сюда не
-            # дойдём (set -e), бэкенд остаётся жив.
-            sudo docker compose down --remove-orphans
-            sudo docker compose up -d
+            set -eu
+            archive=/tmp/unciv-actions/unciv-game-service/${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}/release.tar
+            script="${archive}.py"
+            tar -xOf "$archive" scripts/deploy_release.py > "$script"
+            sudo python3 "$script" unciv-game-service '${{ github.sha }}' "$archive"
