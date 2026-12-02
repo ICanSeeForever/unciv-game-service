@@ -126,7 +126,9 @@ async def _summarize_game(name: str, status: str, host: str | None = None,
 _CORE_DATA = Path("/data/core")  # data core-service, смонтирована read-only
 _INTERNAL_HOST = "https://unciv.icanseeforever.com"
 _EXTERNAL_TTL = 120.0  # сек; не дёргаем uncivserver на каждый запрос списка
-_external_cache: dict[str, tuple[float, dict | None]] = {}
+_ACTIVE_SUMMARY_WAIT = 2.0  # one total budget, not one timeout per external game
+_EXTERNAL_REFRESH_TIMEOUT = 120.0  # release slots even if an upstream stalls
+_external_cache: dict[tuple[str, str, str], tuple[float, dict]] = {}
 _external_pending: dict[tuple[str, str, str], asyncio.Task] = {}
 _external_slots = asyncio.Semaphore(6)
 
@@ -147,45 +149,74 @@ def _external_host(name: str) -> str | None:
 
 
 async def _summarize_external(name: str, status: str, host: str) -> dict | None:
-    now = time.monotonic()
-    hit = _external_cache.get(name)
-    if hit and now - hit[0] < _EXTERNAL_TTL:
-        return hit[1]
     key = (name, status, host)
+    hit = _external_cache.get(key)
+    if hit and time.monotonic() - hit[0] < _EXTERNAL_TTL:
+        return hit[1]
     task = _external_pending.get(key)
     if task is None:
         async def refresh():
             try:
                 async with _external_slots:
-                    g = await _summarize_game(name, status, host)
-                _external_cache[name] = (time.monotonic(), g)
+                    g = await asyncio.wait_for(
+                        _summarize_game(name, status, host),
+                        timeout=_EXTERNAL_REFRESH_TIMEOUT,
+                    )
+                # Failed reads must not replace the last usable roster with None.
+                if g is not None:
+                    _external_cache[key] = (time.monotonic(), g)
                 return g
+            except Exception:
+                # Includes Busy from the bounded IO lane, and malformed saves.
+                # Consume background errors even with no viewers left.
+                log.warning("summary: external refresh failed for %s", name, exc_info=True)
+                return None
             finally:
                 _external_pending.pop(key, None)
         task = asyncio.create_task(refresh())
         _external_pending[key] = task
-    # A disconnected viewer must not cancel the shared refresh for other viewers.
+    if hit:
+        return hit[1]  # stale-while-revalidate: never wait for an expired hit
+    # A disconnected/timed-out viewer must not cancel the shared refresh.
     return await asyncio.shield(task)
 
 
 @router.get("/active-summary", summary="Cheap roster/turn summary of in-progress games")
 async def active_summary() -> dict:
-    """For every non-ended game with a live save: name, map type, current turn,
-    whose turn it is, and the human roster. No native engine (no score/income).
-    Игры на внешнем хосте (без локального live-сейва) читаем через его API."""
+    """Best-effort informational roster, never an ACL input.
+
+    Stale external entries return immediately; cold reads share a total two-second
+    budget. Incomplete external reads continue warming the cache for the next poll.
+    """
     statuses = _session_statuses()
+
     async def summarize(name, status):
-        g = await _summarize_game(name, status)
-        if g is None:
+        try:
+            # Select before resolving/decoding a local save. SYNC games retain
+            # the local preference encoded by _external_host.
             host = _external_host(name)
             if host:
-                g = await _summarize_external(name, status, host)
-        return g
+                return await _summarize_external(name, status, host)
+            return await _summarize_game(name, status)
+        except Exception:
+            log.warning("summary: failed for %s", name, exc_info=True)
+            return None
 
-    # Preserve index order while overlapping independent external reads.
-    games = await asyncio.gather(*(summarize(name, status)
-        for name, status in statuses.items() if status not in _ENDED_STATUSES))
-    return {"games": [g for g in games if g is not None]}
+    tasks = [asyncio.create_task(summarize(name, status))
+             for name, status in statuses.items() if status not in _ENDED_STATUSES]
+    if not tasks:
+        return {"games": []}
+    try:
+        done, _ = await asyncio.wait(tasks, timeout=_ACTIVE_SUMMARY_WAIT)
+        # Preserve index order, including partial responses after the deadline.
+        games = [task.result() for task in tasks if task in done]
+        return {"games": [g for g in games if g is not None]}
+    finally:
+        # Cancel request-owned waiters, not shielded shared external refreshes.
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 @router.get("/game-summary/{name}", summary="Сводка одной игры (в т.ч. завершённой)")
