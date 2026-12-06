@@ -28,8 +28,12 @@ class Task:
     result: Any = None
     error: str | None = None
 
-    def add_log(self, msg: str) -> None:
+    log_en: list[str] = field(default_factory=list)
+    error_en: str | None = None
+
+    def add_log(self, msg: str, en: str | None = None) -> None:
         self.log.append(msg)
+        self.log_en.append(msg if en is None else en)
         self.updated_at = time.time()
 
 
@@ -59,6 +63,8 @@ async def list_tasks() -> list[Task]:
 
 
 async def update_task(task: Task, **kwargs) -> None:
+    if "error" in kwargs and "error_en" not in kwargs:
+        kwargs["error_en"] = kwargs["error"]
     for k, v in kwargs.items():
         setattr(task, k, v)
     task.updated_at = time.time()

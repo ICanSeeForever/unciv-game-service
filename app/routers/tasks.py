@@ -13,8 +13,10 @@ def _task_dict(task) -> dict:
         "created_at": task.created_at,
         "updated_at": task.updated_at,
         "log": task.log,
+        "log_en": task.log_en,
         "result": task.result,
         "error": task.error,
+        "error_en": task.error_en,
     }
 
 

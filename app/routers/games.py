@@ -195,7 +195,7 @@ async def map_check(
         min_land_per_player=min_land_per_player,
         max_land_per_player=max_land_per_player,
     )
-    return {"ok": result.ok, "issues": result.issues, "details": result.details}
+    return {"ok": result.ok, "issues": result.issues, "issues_en": result.issues_en, "details": result.details}
 
 
 # ---------------------------------------------------------------------------
@@ -1266,34 +1266,35 @@ async def _run_start_game(task, body: StartGameRequest) -> None:
             from app.game.engines import CUSTOM_URL
             body.jar_url = body.jar_url or CUSTOM_URL
         if not body.noupdate and body.jar_url:
-            task.add_log("⬇️ Обновление Unciv.jar...")
+            task.add_log("⬇️ Обновление Unciv.jar...", "⬇️ Updating Unciv.jar...")
             try:
                 await launcher.update(body.jar_url)
-                task.add_log("✅ Unciv.jar обновлён.")
+                task.add_log("✅ Unciv.jar обновлён.", "✅ Unciv.jar updated.")
             except Exception as e:
-                await update_task(task, status=TaskStatus.failed, error=f"Ошибка обновления jar: {e}")
+                await update_task(task, status=TaskStatus.failed, error=f"Ошибка обновления jar: {e}", error_en=f"JAR update failed: {e}")
                 return
 
         if body.mod_git_url:
-            task.add_log("⬇️ Обновление мода...")
+            task.add_log("⬇️ Обновление мода...", "⬇️ Updating mod...")
             try:
                 await launcher.clone_mod(body.mod_git_url)
-                task.add_log("✅ Мод обновлён.")
+                task.add_log("✅ Мод обновлён.", "✅ Mod updated.")
             except Exception as e:
-                await update_task(task, status=TaskStatus.failed, error=f"Ошибка обновления мода: {e}")
+                await update_task(task, status=TaskStatus.failed, error=f"Ошибка обновления мода: {e}", error_en=f"Mod update failed: {e}")
                 return
         elif body.builtin_ruleset:
-            task.add_log(f"⬇️ Подготовка рулсета «{body.builtin_ruleset}»...")
+            task.add_log(f"⬇️ Подготовка рулсета «{body.builtin_ruleset}»...", f"⬇️ Preparing ruleset «{body.builtin_ruleset}»...")
             try:
                 # Выкладываем jsons/ из jar на диск — console-режим читает базовые
                 # рулсеты оттуда. Мод-папка НЕ нужна, config.mods не трогаем.
                 await launcher.prepare_builtin_ruleset()
-                task.add_log("✅ Рулсет подготовлен.")
+                task.add_log("✅ Рулсет подготовлен.", "✅ Ruleset prepared.")
             except Exception as e:
-                await update_task(task, status=TaskStatus.failed, error=f"Ошибка подготовки рулсета: {e}")
+                await update_task(task, status=TaskStatus.failed, error=f"Ошибка подготовки рулсета: {e}", error_en=f"Ruleset preparation failed: {e}")
                 return
 
         last_issues: list[str] = []
+        last_issues_en: list[str] = []
 
         for attempt in range(1, max_attempts + 1):
             if task.status == TaskStatus.cancelled:
@@ -1309,7 +1310,9 @@ async def _run_start_game(task, body: StartGameRequest) -> None:
                 logger.error("Attempt %d: Unciv jar crashed: %s", attempt, e)
                 task.add_log(
                     f"⚠️ Попытка #{attempt}: Unciv упал при генерации карты."
-                    + ("" if is_last else "\n🔄 Рестарт...")
+                    + ("" if is_last else "\n🔄 Рестарт..."),
+                    f"⚠️ Attempt #{attempt}: Unciv crashed while generating the map."
+                    + ("" if is_last else "\n🔄 Restarting...")
                 )
                 if is_last:
                     await update_task(task, status=TaskStatus.failed, error=str(e))
@@ -1347,11 +1350,15 @@ async def _run_start_game(task, body: StartGameRequest) -> None:
                 return
 
             last_issues = result.issues
+            last_issues_en = result.issues_en
             is_last = attempt >= max_attempts
             task.add_log(
                 f"⚠️ Попытка #{attempt} не прошла проверку критериев\n\n"
                 f"Несоответствия:\n" + "\n".join(last_issues)
-                + ("" if is_last else "\n🔄 Рестарт...")
+                + ("" if is_last else "\n🔄 Рестарт..."),
+                f"⚠️ Attempt #{attempt} failed the criteria check\n\n"
+                "Issues:\n" + "\n".join(last_issues_en)
+                + ("" if is_last else "\n🔄 Restarting...")
             )
             if is_last:
                 break
@@ -1361,6 +1368,8 @@ async def _run_start_game(task, body: StartGameRequest) -> None:
             status=TaskStatus.failed,
             error=f"❌ Не удалось создать игру за {max_attempts} попыток\n\n"
                   f"Последние несоответствия:\n" + "\n".join(last_issues),
+            error_en=f"❌ Failed to create a game after {max_attempts} attempts\n\n"
+                     "Latest issues:\n" + "\n".join(last_issues_en),
         )
 
 

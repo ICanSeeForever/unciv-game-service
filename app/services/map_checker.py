@@ -18,6 +18,7 @@ class MapCheckResult:
     ok: bool
     issues: list[str] = field(default_factory=list)
     details: dict = field(default_factory=dict)
+    issues_en: list[str] = field(default_factory=list)
 
 
 def _hex_distance(pos1: dict, pos2: dict, map_width: int = 0) -> int:
@@ -176,7 +177,7 @@ def check_map(
                 nations[owner] = {"x": x, "y": y}
 
     if not nations:
-        return MapCheckResult(ok=False, issues=["Не найдены стартовые позиции наций"])
+        return MapCheckResult(ok=False, issues=["Не найдены стартовые позиции наций"], issues_en=["No civilization starting positions found"])
 
     # Дистанционные проверки требуют минимум двух стартов (иначе min() по пустому
     # набору соседей падал с ValueError и рушил всю задачу запуска). Неполная
@@ -186,6 +187,7 @@ def check_map(
         return MapCheckResult(
             ok=False,
             issues=[f"Найдено стартовых позиций: {len(nations)} (нужно ≥2)"],
+            issues_en=[f"Starting positions found: {len(nations)} (need ≥2)"],
         )
 
     boundary_tiles = _find_boundary_tiles(tiles_dict, map_width)
@@ -193,6 +195,7 @@ def check_map(
     min_distances: list[int] = []
     marine_no_coast: list[str] = []
     bad_lux: list[str] = []
+    bad_lux_en: list[str] = []
     near_edge: list[str] = []
 
     for name, pos in nations.items():
@@ -225,6 +228,7 @@ def check_map(
         unique_lux = len(lux_counts)
         if total_lux < min_lux or unique_lux < min_unique_lux:
             bad_lux.append(f"{name} (всего={total_lux}, уник={unique_lux})")
+            bad_lux_en.append(f"{name} (total={total_lux}, unique={unique_lux})")
 
         # Edge proximity check: must be >1 tile from real (non-wrapping) boundary
         for (bx, by) in boundary_tiles:
@@ -241,29 +245,42 @@ def check_map(
     max_dist = max(min_distances)
 
     issues: list[str] = []
+    issues_en: list[str] = []
     if land < expect_min_land:
         issues.append(f"Суша {land} < {expect_min_land} (мин {min_land_pp}/игрок)")
+        issues_en.append(f"Land {land} < {expect_min_land} (min {min_land_pp}/player)")
     if land > expect_max_land:
         issues.append(f"Суша {land} > {expect_max_land} (макс {max_land_pp}/игрок)")
+        issues_en.append(f"Land {land} > {expect_max_land} (max {max_land_pp}/player)")
     if min_dist < min_distance:
         issues.append(f"Мин. дистанция {min_dist} < {min_distance}")
+        issues_en.append(f"Min. distance {min_dist} < {min_distance}")
     if max_dist > max_distance:
         issues.append(f"Макс. дистанция {max_dist} > {max_distance}")
+        issues_en.append(f"Max. distance {max_dist} > {max_distance}")
     if marine_no_coast:
         issues.append(f"Морские нации без побережья: {', '.join(marine_no_coast)}")
+        issues_en.append(f"Maritime civilizations without coast: {', '.join(marine_no_coast)}")
     if bad_lux:
         issues.append(
             f"Люксы в радиусе {luxury_radius} (нужно ≥{min_lux} всего и ≥{min_unique_lux} уник):\n  "
             + "\n  ".join(bad_lux)
         )
+        issues_en.append(
+            f"Luxuries within radius {luxury_radius} (need ≥{min_lux} total and ≥{min_unique_lux} unique):\n  "
+            + "\n  ".join(bad_lux_en)
+        )
     if near_edge:
         issues.append(f"Нации у края карты (≤1 тайла от границы): {', '.join(near_edge)}")
+        issues_en.append(f"Civilizations near map edge (≤1 tile from boundary): {', '.join(near_edge)}")
     # Дуэль (ровно 2 игрока): бан сильных природных чудес — если есть, рестартим карту.
     if player_count == 2 and banned_wonders_found:
         issues.append(
             "Запрещённые для дуэли природные чудеса на карте: "
             + ", ".join(sorted(banned_wonders_found))
         )
+
+        issues_en.append("Natural wonders banned in duels on the map: " + ", ".join(sorted(banned_wonders_found)))
 
     avg_dist = sum(min_distances) / len(min_distances)
     median_dist = statistics.median(min_distances)
@@ -292,4 +309,4 @@ def check_map(
         },
     }
 
-    return MapCheckResult(ok=not issues, issues=issues, details=details)
+    return MapCheckResult(ok=not issues, issues=issues, details=details, issues_en=issues_en)
