@@ -27,7 +27,8 @@ Each entry is:
   Thus this is the native city-screen list, not all hidden/future-tech/obsolete
   ruleset objects. Queued buildings are normally hidden; queued units can remain.
 - `cost`: `INonPerpetualConstruction.getProductionCost(civ, city)`, including
-  native speed/civ/city modifiers. This is the total cost, not remaining work.
+  native speed/civ/city modifiers. This is the total cost, not remaining work. Negative native sentinels (e.g.
+  unbuildable Synagogue cost -1) become null, never a negative displayed price.
 - `turns`: `CityConstructions.turnsToConstruction(name, useStoredProduction)`.
   Match `CityConstructionsTable.getConstructionButtonDTOs`: use stored production
   for buildings or units not already queued; another queued unit copy cannot

@@ -52,7 +52,8 @@ public class ProductionCatalogSmoke {
                     if (!buildable) blocked++;
                     if (item instanceof INonPerpetualConstruction) {
                         INonPerpetualConstruction finite = (INonPerpetualConstruction) item;
-                        check(row.getInt("cost") == finite.getProductionCost(civ, city), "native cost");
+                        int nativeCost = finite.getProductionCost(civ, city);
+                        check(nativeCost < 0 ? row.get("cost").isNull() : row.getInt("cost") == nativeCost, "native cost (negative sentinel is null)");
                         int eta = city.getCityConstructions().turnsToConstruction(item.getName(), item instanceof Building || !queue.contains(item.getName()));
                         check(eta >= 0 && eta < Integer.MAX_VALUE ? row.getInt("turns") == eta : row.get("turns").isNull(), "native ETA");
                         Iterator<RejectionReason> reasons = finite.getRejectionReasons(city.getCityConstructions(), queue).iterator();

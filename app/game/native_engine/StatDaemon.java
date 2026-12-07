@@ -359,7 +359,7 @@ public class StatDaemon {
                 catch (Throwable ignored) { /* unavailable, not false */ }
                 if (entry instanceof INonPerpetualConstruction) {
                     INonPerpetualConstruction finite = (INonPerpetualConstruction) entry;
-                    try { cost = finite.getProductionCost(c.getCiv(), c); }
+                    try { int value = finite.getProductionCost(c.getCiv(), c); if (value >= 0) cost = value; }
                     catch (Throwable ignored) { /* unavailable, not zero */ }
                     try {
                         // Same as native getConstructionButtonDTOs: another copy
