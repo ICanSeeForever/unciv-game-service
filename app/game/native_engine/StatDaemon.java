@@ -10,6 +10,9 @@ import com.unciv.logic.city.City;
 import com.unciv.logic.battle.CityCombatant;
 import com.unciv.models.stats.Stats;
 import com.unciv.models.ruleset.Building;
+import com.unciv.models.ruleset.IConstruction;
+import com.unciv.models.ruleset.INonPerpetualConstruction;
+import com.unciv.models.ruleset.RejectionReason;
 import com.unciv.models.ruleset.PerpetualConstruction;
 import java.util.HashSet;
 import java.io.BufferedReader;
@@ -274,6 +277,7 @@ public class StatDaemon {
           .append("\"maxHealth\":").append(maxHealth)
           .append(",\"id\":\"").append(esc(c.getId())).append("\"");
         appendCityScreen(sb, c);
+        sb.append(",\"productionCatalog\":").append(productionCatalog(c));
         sb.append("}");
     }
 
@@ -325,6 +329,72 @@ public class StatDaemon {
         sb.append("]");
     }
 
+    /** Native city-screen selection list, not the entire ruleset or a simulated queue.
+     * Build into a separate buffer: unsupported displayability must yield null,
+     * never a partial list or damaged enclosing city/civilization JSON.
+     */
+    private static String productionCatalog(City c) {
+        try {
+            List<String> queue = new ArrayList<>(c.getCityConstructions().getConstructionQueue());
+            List<IConstruction> entries = new ArrayList<>();
+            entries.addAll(c.getRuleset().getUnits().values());
+            entries.addAll(c.getRuleset().getBuildings().values());
+            entries.addAll(PerpetualConstruction.Companion.getPerpetualConstructionsMap().values());
+            StringBuilder result = new StringBuilder("[");
+            boolean first = true;
+            for (IConstruction entry : entries) {
+                if (!entry.shouldBeDisplayed(c.getCityConstructions(), queue)) continue;
+                if (!first) result.append(",");
+                first = false;
+                boolean perpetual = entry instanceof PerpetualConstruction;
+                String kind = perpetual ? "project" : "unit";
+                if (entry instanceof Building) {
+                    Building b = (Building) entry;
+                    kind = b.isWonder() ? "wonder" : b.isNationalWonder() ? "nationalWonder" : "building";
+                }
+                Integer cost = null, turns = null;
+                Boolean buildable = null;
+                String reasons = null;
+                try { buildable = entry.isBuildable(c.getCityConstructions()); }
+                catch (Throwable ignored) { /* unavailable, not false */ }
+                if (entry instanceof INonPerpetualConstruction) {
+                    INonPerpetualConstruction finite = (INonPerpetualConstruction) entry;
+                    try { cost = finite.getProductionCost(c.getCiv(), c); }
+                    catch (Throwable ignored) { /* unavailable, not zero */ }
+                    try {
+                        // Same as native getConstructionButtonDTOs: another copy
+                        // of an already queued unit cannot reuse stored work.
+                        boolean stored = entry instanceof Building || !queue.contains(entry.getName());
+                        int eta = c.getCityConstructions().turnsToConstruction(entry.getName(), stored);
+                        if (eta >= 0 && eta < Integer.MAX_VALUE) turns = eta;
+                    } catch (Throwable ignored) { /* unavailable / infinite */ }
+                    try {
+                        StringBuilder rs = new StringBuilder("[");
+                        java.util.Iterator<RejectionReason> it = finite.getRejectionReasons(c.getCityConstructions(), queue).iterator();
+                        boolean rf = true;
+                        while (it.hasNext()) {
+                            RejectionReason reason = it.next();
+                            if (!rf) rs.append(",");
+                            rf = false;
+                            rs.append("\"").append(esc(reason.getErrorMessage())).append("\"");
+                        }
+                        reasons = rs.append("]").toString();
+                    } catch (Throwable ignored) { /* unknown constraints, not [] */ }
+                }
+                // PerpetualConstruction has no rejection-reason API. Keep null;
+                // its native isBuildable/shouldBeDisplayed still apply.
+                result.append("{\"name\":\"").append(esc(entry.getName()))
+                      .append("\",\"kind\":\"").append(kind)
+                      .append("\",\"cost\":").append(cost)
+                      .append(",\"turns\":").append(turns)
+                      .append(",\"isPerpetual\":").append(perpetual)
+                      .append(",\"buildable\":").append(buildable)
+                      .append(",\"rejectionReasons\":").append(reasons).append("}");
+            }
+            return result.append("]").toString();
+        } catch (Throwable unavailable) { return "null"; }
+    }
+
     /** Leading integer of a turnsToTech() string ("2", "∞", …); -1 if none. */
     private static int parseTurns(String s) {
         if (s == null) return -1;
@@ -348,6 +418,13 @@ public class StatDaemon {
     }
 
     private static String esc(String s) {
-        return s.replace("\\", "\\\\").replace("\"", "\\\"");
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            if (ch == '\\' || ch == '"') out.append('\\').append(ch);
+            else if (ch < 0x20) out.append(String.format("\\u%04x", (int) ch));
+            else out.append(ch);
+        }
+        return out.toString();
     }
 }

@@ -69,3 +69,49 @@ def test_native_unavailable_does_not_invent_production(monkeypatch):
     assert state['nativeStatus'] == 'unavailable'
     assert state['cities'][0]['construction']['cost'] is None
     assert state['cities'][0]['construction']['turns'] is None
+
+
+def test_catalog_is_native_only_and_preserves_unsupported(monkeypatch):
+    monkeypatch.setattr(s, '_remap_speed_for_engine', lambda save: None)
+    monkeypatch.setattr(s, '_player_id_to_name', lambda: {})
+    catalog = [
+        {'name': 'Archer', 'kind': 'unit', 'cost': 40, 'turns': 3,
+         'isPerpetual': False, 'buildable': False,
+         'rejectionReasons': ['Consumes [1] [Iron]']},
+        {'name': 'Science', 'kind': 'project', 'cost': None, 'turns': None,
+         'isPerpetual': True, 'buildable': True, 'rejectionReasons': None},
+    ]
+    for value in (catalog, [], None):
+        monkeypatch.setattr(s, 'compute_income_native', lambda save: {
+            'Rome': {'cities': {'1,2': {'productionCatalog': value}}}})
+        state = s._build_state(save_with_city(), 'test')
+        assert state['cities'][0]['productionCatalog'] == value
+        assert s._build_state(save_with_city(), 'test', include_native=False)['cities'][0]['productionCatalog'] is None
+    monkeypatch.setattr(s, 'compute_income_native', lambda save: None)
+    assert s._build_state(save_with_city(), 'test')['cities'][0]['productionCatalog'] is None
+
+
+def test_catalog_does_not_cross_city_or_owner(monkeypatch):
+    monkeypatch.setattr(s, '_remap_speed_for_engine', lambda save: None)
+    monkeypatch.setattr(s, '_player_id_to_name', lambda: {})
+    monkeypatch.setattr(s, 'compute_income_native', lambda save: {
+        'Greece': {'cities': {'1,2': {'productionCatalog': []}}},
+        'Rome': {'cities': {'2,3': {'productionCatalog': []}}}})
+    assert s._build_state(save_with_city(), 'test')['cities'][0]['productionCatalog'] is None
+
+
+def test_catalog_current_and_history_keep_acl(monkeypatch):
+    import asyncio
+    import pytest
+    from fastapi import HTTPException
+    from starlette.requests import Request
+    monkeypatch.setattr(s, '_is_spectatable', lambda name: False)
+    def never_load(*args, **kwargs):
+        raise AssertionError('Denied catalog must not load a save')
+    monkeypatch.setattr(s, '_backup_folder', never_load)
+    for turn in ('current', '7'):
+        for part in ('scene', 'full'):
+            with pytest.raises(HTTPException) as exc:
+                asyncio.run(s.game_state('active', Request({'type': 'http', 'headers': []}),
+                                         turn=turn, snap=None, rfile=None, part=part))
+            assert exc.value.status_code == 403
