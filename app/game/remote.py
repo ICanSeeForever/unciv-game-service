@@ -41,11 +41,9 @@ FALLBACK_UID = "5f6d4c3b-2a19-4e87-b6c5-0d1e2f3a4b5c"
 _UNCIV_UA = os.getenv("UNCIV_USER_AGENT", "Unciv/4.21.14-GNU-Terry-Pratchett")
 _HEADERS = {"User-Agent": _UNCIV_UA}
 
-# Форвард-прокси (tinyproxy) для ЗАЛИВКИ (PUT) на uncivserver. Наш боевой IP kingru
-# забанен Cloudflare-WAF на крупных PUT (мелкие проходят), поэтому большие сейвы льём
-# через доступные Lithium/Helium. GET также использует эту цепочку.
-# Env — список URL через запятую: пробуем по порядку (Lithium, затем Helium-фолбэк), а
-# если ни один не сработал — прямой заход как последний резерв (пройдёт хотя бы мелочь).
+# Прокси для внешних GET/PUT: крупные передачи напрямую блокируются Cloudflare-WAF.
+# UNCIV_UPLOAD_PROXY задаёт HTTP/SOCKS5 URL через запятую в порядке попыток;
+# прямое соединение остаётся последним резервом.
 _UPLOAD_PROXIES = [p.strip() for p in (os.getenv("UNCIV_UPLOAD_PROXY") or "").split(",")
                    if p.strip()]
 

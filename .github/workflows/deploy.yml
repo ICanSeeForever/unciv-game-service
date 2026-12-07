@@ -45,4 +45,4 @@ jobs:
             archive=/tmp/unciv-actions/unciv-game-service/${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}/release.tar
             script="${archive}.py"
             tar -xOf "$archive" scripts/deploy_release.py > "$script"
-            sudo env ACTIONS_RUN_URL='${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}' ACTIONS_RUN_ATTEMPT='${{ github.run_attempt }}' python3 "$script" unciv-game-service '${{ github.sha }}' "$archive" --upload-proxies-file /home/forclaude/.local/share/infra-secrets/unciv-upload-proxies.json
+            sudo env ACTIONS_RUN_URL='${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}' ACTIONS_RUN_ATTEMPT='${{ github.run_attempt }}' python3 "$script" unciv-game-service '${{ github.sha }}' "$archive"
