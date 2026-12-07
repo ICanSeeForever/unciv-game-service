@@ -1,0 +1,71 @@
+"""City screen is an additive projection, never a speculative production calculator."""
+from app.routers import spectator as s
+
+
+def save_with_city(**overrides):
+    city = {"id": "city-uuid", "name": "Same name", "location": {"x": 1, "y": 2},
+            "tiles": [{"x": 1, "y": 2}, {"x": 2}],
+            "lockedTiles": [{"x": 2}], "workedTiles": [{"x": 2}],
+            "cityConstructions": {"constructionQueue": ["Archer", "Granary", "Archer"],
+                                  "inProgressConstructions": {"Archer": 12, "Granary": 3},
+                                  "builtBuildings": ["Palace", "Great Library"]}}
+    city.update(overrides)
+    return {"civilizations": [{"civName": "Rome", "cities": [city]}]}
+
+
+def test_save_city_identity_tiles_queue_and_unknown_metadata():
+    city = s._extract_cities(save_with_city())[0]
+    assert city["id"] == "city-uuid"
+    assert city["ownedTiles"] == [{"x": 1, "y": 2}, {"x": 2, "y": 0}]
+    assert city["lockedTiles"] == city["workedTiles"] == [{"x": 2, "y": 0}]
+    assert [entry["workDone"] for entry in city["productionQueue"]] == [12, 3, 0]
+    assert [entry["name"] for entry in city["productionQueue"]] == ["Archer", "Granary", "Archer"]
+    assert all(entry["cost"] is None and entry["turns"] is None
+               for entry in city["productionQueue"])
+    assert city["construction"] == city["productionQueue"][0]
+    assert city["buildings"] == ["Palace", "Great Library"]
+    assert city["buildingDetails"][0]["isCapital"] is True
+    assert city["buildingDetails"][1]["isWonder"] is None
+
+
+def test_empty_city_and_legacy_separate_active_construction():
+    city = s._extract_cities(save_with_city(id=None, cityConstructions={}))[0]
+    assert city["id"] is None
+    assert city["construction"] is None and city["productionQueue"] == []
+    entries = s._city_queue({"currentConstructionFromQueue": "Monument",
+                             "constructionQueue": ["Granary"],
+                             "inProgressConstructions": {"Monument": {"value": 4}}})
+    assert [entry["name"] for entry in entries] == ["Monument", "Granary"]
+    assert entries[0]["workDone"] == 4
+
+
+def test_native_projection_and_raw_scene_are_consistent(monkeypatch):
+    monkeypatch.setattr(s, '_remap_speed_for_engine', lambda save: None)
+    monkeypatch.setattr(s, '_player_id_to_name', lambda: {})
+    queue = [{"name": "Archer", "workDone": 12, "cost": 40, "turns": 3, "isPerpetual": False},
+             {"name": "Gold", "workDone": None, "cost": None, "turns": None, "isPerpetual": True}]
+    details = [{"name": "Palace", "isWonder": False, "isNationalWonder": False, "isCapital": True}]
+    monkeypatch.setattr(s, 'compute_income_native', lambda save: {
+        'Rome': {'cities': {'1,2': {'id': 'native-id', 'productionQueue': queue,
+                                   'buildingDetails': details}}}})
+    save = save_with_city()
+    native = s._build_state(save, 'test')['cities'][0]
+    assert native['productionQueue'] == queue
+    assert native['construction'] == queue[0]
+    assert native['buildingDetails'] == details
+    assert native['id'] == 'native-id'
+    raw = s._build_state(save, 'test', include_native=False)['cities'][0]
+    assert raw['id'] == 'city-uuid'
+    assert raw['construction']['cost'] is None
+    assert raw['ownedTiles'] == native['ownedTiles']
+    assert save['civilizations'][0]['cities'][0]['id'] == 'city-uuid'
+
+
+def test_native_unavailable_does_not_invent_production(monkeypatch):
+    monkeypatch.setattr(s, '_remap_speed_for_engine', lambda save: None)
+    monkeypatch.setattr(s, '_player_id_to_name', lambda: {})
+    monkeypatch.setattr(s, 'compute_income_native', lambda save: None)
+    state = s._build_state(save_with_city(), 'test')
+    assert state['nativeStatus'] == 'unavailable'
+    assert state['cities'][0]['construction']['cost'] is None
+    assert state['cities'][0]['construction']['turns'] is None

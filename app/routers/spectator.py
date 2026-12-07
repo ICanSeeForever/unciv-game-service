@@ -654,6 +654,28 @@ def _majority_religion(city: dict) -> str | None:
     return name if value > 0 else None
 
 
+def _city_positions(positions) -> list[dict]:
+    return [{"x": p.get("x", 0), "y": p.get("y", 0)}
+            for p in (positions or []) if isinstance(p, dict)]
+
+
+def _city_queue(cc: dict) -> list[dict]:
+    names = list(cc.get("constructionQueue") or [])
+    # Old saves may serialize the active construction separately.
+    current = cc.get("currentConstructionFromQueue")
+    if current and (not names or names[0] != current):
+        names.insert(0, current)
+    progress = cc.get("inProgressConstructions") or {}
+    seen = set()
+    result = []
+    for name in names:
+        result.append({"name": name,
+                       "workDone": 0 if name in seen else _unbox_num(progress.get(name, 0)),
+                       "cost": None, "turns": None, "isPerpetual": None})
+        seen.add(name)
+    return result
+
+
 def _extract_cities(save: dict) -> list[dict]:
     """Cities with the data the web viewer's city button plate needs (Unciv CityButton)."""
     cities: list[dict] = []
@@ -664,15 +686,14 @@ def _extract_cities(save: dict) -> list[dict]:
             loc = city.get("location") or {}
             cc = city.get("cityConstructions") or {}
             built = cc.get("builtBuildings") or []
-            queue = cc.get("constructionQueue") or []
-            current = cc.get("currentConstructionFromQueue") or (queue[0] if queue else None)
-            in_progress = cc.get("inProgressConstructions") or {}
+            queue = _city_queue(cc)
             pop = city.get("population") or {}
             # Capital = holds a building that "Indicates the capital city"
             # (Palace, or Hungary's Orszaggyules) — NOT isOriginalCapital, which
             # stays true for former capitals that were moved/conquered.
             is_capital = "Palace" in built or "Orszaggyules" in built
             cities.append({
+                "id": city.get("id") or None,
                 "x": loc.get("x", 0),
                 "y": loc.get("y", 0),
                 "name": city.get("name") or "",
@@ -682,11 +703,18 @@ def _extract_cities(save: dict) -> list[dict]:
                 # missing value means a size-1 city, not size 0.
                 "population": pop.get("population", 1),
                 "foodStored": pop.get("foodStored", 0),
-                "construction": ({"name": current, "workDone": in_progress.get(current, 0)}
-                                 if current else None),
+                "construction": dict(queue[0]) if queue else None,
+                "productionQueue": queue,
                 "religion": _majority_religion(city),
                 "health": city.get("health", 0),
                 "buildings": list(built),
+                "buildingDetails": [
+                    {"name": name, "isWonder": None, "isNationalWonder": None,
+                     "isCapital": True if name in ("Palace", "Orszaggyules") else None}
+                    for name in built
+                ],
+                "ownedTiles": _city_positions(city.get("tiles")),
+                "lockedTiles": _city_positions(city.get("lockedTiles")),
                 "ownerTechs": owner_techs,
                 # For the per-turn city stats (production/food -> construction &
                 # growth turns, starvation): tiles this city works + its specialists.
@@ -1248,6 +1276,13 @@ def _build_state(save: dict, game_id: str, *, expose_player_id: bool = False,
         for city in cities:
             cs = city_stats.get((city.get("owner"), f"{city.get('x')},{city.get('y')}"))
             if cs:
+                # Enrich only from this city's native record; no new access path.
+                for key in ("id", "productionQueue", "buildingDetails"):
+                    if key in cs:
+                        city[key] = cs[key]
+                if "productionQueue" in cs:
+                    city["construction"] = (dict(cs["productionQueue"][0])
+                                            if cs["productionQueue"] else None)
                 city["growthTurns"] = int(cs.get("growth", -1))
                 city["starvationTurns"] = int(cs.get("starve", -1))
                 city["productionTurns"] = int(cs.get("production", -1))

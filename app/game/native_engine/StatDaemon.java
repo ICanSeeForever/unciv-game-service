@@ -9,6 +9,9 @@ import com.unciv.logic.civilization.Civilization;
 import com.unciv.logic.city.City;
 import com.unciv.logic.battle.CityCombatant;
 import com.unciv.models.stats.Stats;
+import com.unciv.models.ruleset.Building;
+import com.unciv.models.ruleset.PerpetualConstruction;
+import java.util.HashSet;
 import java.io.BufferedReader;
 import java.io.FileDescriptor;
 import java.io.FileOutputStream;
@@ -269,7 +272,57 @@ public class StatDaemon {
           .append("\"strength\":").append(strength).append(",")
           .append("\"health\":").append(health).append(",")
           .append("\"maxHealth\":").append(maxHealth)
-          .append("}");
+          .append(",\"id\":\"").append(esc(c.getId())).append("\"");
+        appendCityScreen(sb, c);
+        sb.append("}");
+    }
+
+    /** Exact native costs, never a speculative cumulative queue ETA. */
+    private static void appendCityScreen(StringBuilder sb, City c) {
+        sb.append(",\"productionQueue\":[");
+        HashSet<String> seen = new HashSet<>();
+        boolean first = true;
+        for (String name : c.getCityConstructions().getConstructionQueue()) {
+            boolean active = first;
+            if (!first) sb.append(",");
+            first = false;
+            // Unknown mod items must not get invented costs or classifications.
+            boolean finite = c.getRuleset().getBuildings().containsKey(name)
+                || c.getRuleset().getUnits().containsKey(name);
+            boolean perpetual = PerpetualConstruction.Companion.isNamePerpetual(name);
+            Integer cost = null, turns = null;
+            int work = seen.add(name) ? c.getCityConstructions().getWorkDone(name) : 0;
+            if (finite) {
+                try {
+                    cost = c.getCityConstructions().getRemainingWork(name, false);
+                    if (active) {
+                        int eta = c.getCityConstructions().turnsToConstruction(name, true);
+                        if (eta >= 0 && eta < Integer.MAX_VALUE) turns = eta;
+                    }
+                } catch (Throwable ignored) { /* unavailable, not zero */ }
+            }
+            sb.append("{\"name\":\"").append(esc(name)).append("\",\"workDone\":")
+              .append(finite ? Integer.toString(work) : "null")
+              .append(",\"cost\":").append(cost)
+              .append(",\"turns\":").append(turns)
+              .append(",\"isPerpetual\":").append(finite ? "false" : perpetual ? "true" : "null").append("}");
+        }
+        sb.append("],\"buildingDetails\":[");
+        first = true;
+        for (Building b : c.getRuleset().getBuildings().values()) {
+            String name = b.getName();
+            if (!c.getCityConstructions().isBuilt(name)) continue;
+            if (!first) sb.append(",");
+            first = false;
+            sb.append("{\"name\":\"").append(esc(name)).append("\",\"isWonder\":")
+              .append(b == null ? "null" : Boolean.toString(b.isWonder()))
+              .append(",\"isNationalWonder\":")
+              .append(b == null ? "null" : Boolean.toString(b.isNationalWonder()))
+              .append(",\"isCapital\":")
+              .append(b == null ? "null" : Boolean.toString(b.getUniques().contains("Indicates the capital city")))
+              .append("}");
+        }
+        sb.append("]");
     }
 
     /** Leading integer of a turnsToTech() string ("2", "∞", …); -1 if none. */
