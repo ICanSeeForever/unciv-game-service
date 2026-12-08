@@ -1,0 +1,7 @@
+{
+  "fixture_json_bytes": 1146671,
+  "samples": 30,
+  "old_warm_ms_median": 78.55524550541304,
+  "new_warm_ms_median": 16.265841491986066,
+  "note": "synthetic artifact cache only, no archive/hash/ACL/HTTP"
+}

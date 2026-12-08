@@ -210,7 +210,19 @@ class ArtifactCache:
 
     async def get(self, identity, build, lane=native_lane):
         key = hashlib.sha256(identity.encode()).hexdigest()
+        deadline = asyncio.get_running_loop().time() + settings.replay_wait_seconds
         task = self.flights.get(key)
+        if task is None:
+            # A cache read decodes compressed bytes into a caller-owned tree.
+            # Return it directly: deepcopy here traverses the entire map twice.
+            # In-flight builds still need independent copies for every waiter.
+            value = await asyncio.wait_for(io_lane.run(self._read, key),
+                                           settings.replay_wait_seconds)
+            if value is not None:
+                self.hits += 1
+                return value
+            # Another request may have started preparation while we read.
+            task = self.flights.get(key)
         if task is None:
             if len(self.flights) >= max(1, settings.replay_queue_size):
                 raise Busy('Replay artifact queue is full')
@@ -232,7 +244,8 @@ class ArtifactCache:
                     f.exception()  # retrieve even when every waiter disconnected
             task.add_done_callback(done)
         # Each caller owns its returned dict: personalization never mutates shared jobs.
-        value = await asyncio.wait_for(asyncio.shield(task), settings.replay_wait_seconds)
+        remaining = max(0, deadline - asyncio.get_running_loop().time())
+        value = await asyncio.wait_for(asyncio.shield(task), remaining)
         import copy
         return await io_lane.run(copy.deepcopy, value)
 

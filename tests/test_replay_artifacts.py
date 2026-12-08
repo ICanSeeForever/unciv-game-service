@@ -386,3 +386,66 @@ def test_manifest_revision_invalidates_replacement_with_preserved_mtime(tmp_path
     assert before['manifestRevision'] != after['manifestRevision']
     assert before['snapshots'][0]['idx'] == after['snapshots'][0]['idx']
     assert before['snapshots'][0]['archiveDigest'] != after['snapshots'][0]['archiveDigest']
+
+
+def test_warm_cache_owns_nested_state_without_deepcopy(monkeypatch):
+    import copy
+    cache = ra.ArtifactCache(memory_bytes=4096)
+    original = {'nativeStatus': 'ready', 'tiles': [{'yield': {'food': 2}}],
+                'civStats': {'Rome': {'gold': 3}}}
+
+    async def work():
+        await cache.get('owned', lambda: original)
+        monkeypatch.setattr(copy, 'deepcopy', lambda _: pytest.fail('warm read must not copy'))
+        values = await asyncio.gather(*(cache.get('owned', lambda: pytest.fail('warm build'))
+                                       for _ in range(10)))
+        values[0]['tiles'][0]['yield']['food'] = 999
+        values[0]['civStats']['Rome']['playerId'] = 'private'
+        for value in values[1:]:
+            assert value['tiles'][0]['yield']['food'] == 2
+            assert 'playerId' not in value['civStats']['Rome']
+        fresh = await cache.get('owned', lambda: pytest.fail('warm build'))
+        assert fresh == original
+        assert cache.misses == 1
+        assert cache.hits == 11
+
+    run(work())
+
+
+@pytest.mark.parametrize('cancel', [False, True])
+def test_warm_read_timeout_or_cancellation_keeps_lane_capacity(monkeypatch, cancel):
+    lane = ra.Lane(workers=1, capacity=1)
+    cache = ra.ArtifactCache()
+    started, release = threading.Event(), threading.Event()
+    def blocking_read(key):
+        started.set()
+        release.wait(2)
+        return {'nativeStatus': 'ready'}
+    monkeypatch.setattr(ra, 'io_lane', lane)
+    monkeypatch.setattr(cache, '_read', blocking_read)
+    monkeypatch.setattr(ra.settings, 'replay_wait_seconds', .05)
+
+    async def work():
+        task = asyncio.create_task(cache.get('slow', lambda: pytest.fail('must not build')))
+        while not started.is_set():
+            await asyncio.sleep(.001)
+        if cancel:
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError if cancel else asyncio.TimeoutError):
+            await task
+        assert lane.pending == 1
+        with pytest.raises(ra.Busy):
+            await lane.run(lambda: None)
+        assert not cache.flights
+        release.set()
+        for _ in range(100):
+            if lane.pending == 0:
+                break
+            await asyncio.sleep(.001)
+        assert lane.pending == 0
+
+    try:
+        run(work())
+    finally:
+        release.set()
+        lane.executor.shutdown()

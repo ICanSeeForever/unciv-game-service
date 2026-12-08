@@ -1148,7 +1148,7 @@ def _build_state(save: dict, game_id: str, *, expose_player_id: bool = False,
     # (она ставит игре валидную скорость), ремапим недоступную скорость на ближайшую
     # валидную ТОЛЬКО для входа движка (на отдаваемые данные не влияет).
     save = copy.deepcopy(save)
-    native_save = copy.deepcopy(save)
+    native_save = copy.deepcopy(save) if include_native else save
     from app.game.engines import variant_for_save
     if include_native and variant_for_save(native_save) == "official":
         _remap_speed_for_engine(native_save)
