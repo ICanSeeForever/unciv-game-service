@@ -43,7 +43,9 @@ public class StatDumper {
                   .append("\"culture\":").append(Math.round(s.getCulture())).append(",")
                   .append("\"faith\":").append(Math.round(s.getFaith())).append(",")
                   .append("\"happiness\":").append(civ.getHappiness())
-                  .append("}");
+                  .append(",");
+                StatDaemon.appendVision(sb, civ);
+                sb.append("}");
             } catch (Throwable t) {
                 // Skip civs the engine can't compute (leave them to the caller's fallback).
             }

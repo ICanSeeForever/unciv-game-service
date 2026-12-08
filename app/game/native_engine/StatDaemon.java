@@ -75,6 +75,25 @@ public class StatDaemon {
         System.exit(0);
     }
 
+    /** Native sight after gameInfoFromString initializes all unit/civ transients.
+     * Includes promotions, LOS, borders, allied city states and engine-version rules.
+     * Stable ordering makes cached artifacts deterministic. No game turn is advanced.
+     */
+    public static void appendVision(StringBuilder sb, Civilization civ) {
+        List<String> positions = new ArrayList<>();
+        for (var tile : civ.getViewableTiles())
+            positions.add(tile.getPosition().getX() + "," + tile.getPosition().getY());
+        java.util.Collections.sort(positions);
+        sb.append("\"visibleTiles\":[");
+        boolean first = true;
+        for (String position : positions) {
+            if (!first) sb.append(",");
+            first = false;
+            sb.append("\"").append(position).append("\"");
+        }
+        sb.append("]");
+    }
+
     private static List<String> getStrategicResources(GameInfo gi) {
         if (strategicResources == null) {
             List<String> names = new ArrayList<>();
@@ -111,6 +130,9 @@ public class StatDaemon {
                   .append("\"happiness\":").append(civ.getHappiness()).append(",")
                   .append("\"prophetFaithCost\":").append(civ.getReligionManager().faithForNextGreatProphet()).append(",")
                   .append("\"policyTurns\":").append(policyTurns(civ, s.getCulture())).append(",");
+
+                appendVision(sb, civ);
+                sb.append(",");
 
                 // Net available strategic resources (produced - consumed + traded).
                 sb.append("\"resources\":{");

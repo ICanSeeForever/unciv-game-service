@@ -1235,6 +1235,8 @@ def _build_state(save: dict, game_id: str, *, expose_player_id: bool = False,
             for xy in inc.get("embarked") or []:
                 embarked.add((name, xy))
             if name in civ_stats:
+                if "visibleTiles" in inc:
+                    civ_stats[name]["visibleTiles"] = list(inc["visibleTiles"])
                 civ_stats[name]["income"] = {
                     "gold": int(inc.get("gold", 0)),
                     "science": int(inc.get("science", 0)),
