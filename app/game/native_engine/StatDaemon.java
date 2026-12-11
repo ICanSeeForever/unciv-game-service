@@ -7,6 +7,12 @@ import com.unciv.logic.files.UncivFiles;
 import com.unciv.logic.GameInfo;
 import com.unciv.logic.civilization.Civilization;
 import com.unciv.logic.city.City;
+import com.unciv.logic.city.GreatPersonPointsBreakdown;
+import com.unciv.models.Counter;
+import com.unciv.models.ruleset.Specialist;
+import com.unciv.models.stats.Stat;
+import java.util.Map;
+import java.util.TreeSet;
 import com.unciv.logic.battle.CityCombatant;
 import com.unciv.models.stats.Stats;
 import com.unciv.models.ruleset.Building;
@@ -300,7 +306,122 @@ public class StatDaemon {
           .append(",\"id\":\"").append(esc(c.getId())).append("\"");
         appendCityScreen(sb, c);
         sb.append(",\"productionCatalog\":").append(productionCatalog(c));
+        sb.append(",\"specialistDetails\":").append(specialistDetails(c));
+        sb.append(",\"greatPeople\":").append(greatPeople(c));
         sb.append("}");
+    }
+
+    /** Native SpecialistAllocationTable values: city-wide slots and modified per-person
+     * yields, NOT guessed per-building occupancy or final city-percent-multiplied yields. */
+    private static String specialistDetails(City c) {
+        try {
+            Counter<String> slots = c.getPopulation().getMaxSpecialists();
+            Counter<String> assigned = c.getPopulation().getNewSpecialists();
+            TreeSet<String> names = new TreeSet<>(slots.keySet());
+            names.addAll(assigned.keySet());
+            StringBuilder result = new StringBuilder("[");
+            boolean first = true;
+            for (String name : names) {
+                Specialist specialist = c.getRuleset().getSpecialists().get(name);
+                if (specialist == null) continue; // same native missing-mod behavior
+                if (!first) result.append(",");
+                first = false;
+                String yields = "null";
+                try {
+                    Stats stats = c.getCityStats().getStatsOfSpecialist(name);
+                    StringBuilder values = new StringBuilder("{");
+                    boolean vf = true;
+                    for (Stat stat : Stat.values()) {
+                        float value = stats.get(stat);
+                        if (value == 0) continue;
+                        if (!Float.isFinite(value)) throw new IllegalStateException("non-finite stat");
+                        if (!vf) values.append(",");
+                        vf = false;
+                        values.append("\"").append(stat.name()).append("\":").append(value);
+                    }
+                    yields = values.append("}").toString();
+                } catch (Throwable unavailable) { /* unavailable is not zero */ }
+                result.append("{\"name\":\"").append(esc(name)).append("\",\"assigned\":")
+                    .append(assigned.get(name)).append(",\"slots\":").append(slots.get(name))
+                    .append(",\"color\":").append(specialist.getColor().toString())
+                    .append(",\"yields\":").append(yields)
+                    .append(",\"greatPersonPoints\":").append(counterJson(specialist.getGreatPersonPoints())).append("}");
+            }
+            return result.append("]").toString();
+        } catch (Throwable unavailable) { return "null"; }
+    }
+
+    private static String counterJson(Counter<String> counter) {
+        StringBuilder result = new StringBuilder("{");
+        boolean first = true;
+        for (String name : new TreeSet<>(counter.keySet())) {
+            if (!first) result.append(",");
+            first = false;
+            result.append("\"").append(esc(name)).append("\":").append(counter.get(name));
+        }
+        return result.append("}").toString();
+    }
+
+    /** Official engines pool points empire-wide. Custom engine owns the decision,
+     * including CivWideGreatPersonPoints exceptions; never infer it from unit names.
+     * Only absence of the custom API means official semantics; invocation failure
+     * remains unavailable rather than incorrectly claiming civilization scope. */
+    private static boolean usesCityPoints(City c, String name) throws Exception {
+        Object manager = c.getCiv().getGreatPeople();
+        try {
+            return (Boolean) manager.getClass().getMethod("usesCityPoints", String.class).invoke(manager, name);
+        } catch (NoSuchMethodException officialEngine) { return false; }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Counter<String> cityPoints(City c) throws Exception {
+        return (Counter<String>) c.getClass().getMethod("getStoredGreatPersonPoints").invoke(c);
+    }
+
+    private static String greatPeople(City c) {
+        try {
+            GreatPersonPointsBreakdown breakdown = new GreatPersonPointsBreakdown(c);
+            Counter<String> rates = breakdown.sum();
+            TreeSet<String> names = new TreeSet<>(breakdown.getAllNames());
+            // Preserve accumulated progress even after a specialist is unassigned.
+            names.addAll(c.getCiv().getGreatPeople().getGreatPersonPointsCounter().keySet());
+            try { names.addAll(cityPoints(c).keySet()); }
+            catch (NoSuchMethodException officialEngine) { /* no city pool */ }
+            StringBuilder result = new StringBuilder("[");
+            boolean first = true;
+            for (String name : names) {
+                if (!c.getRuleset().getUnits().containsKey(name)) continue;
+                Boolean cityScope = null;
+                Integer points = null, threshold = null;
+                try {
+                    cityScope = usesCityPoints(c, name);
+                    points = (cityScope ? cityPoints(c) : c.getCiv().getGreatPeople().getGreatPersonPointsCounter()).get(name);
+                } catch (Throwable unavailable) { /* unknown scope/progress */ }
+                try { threshold = c.getCiv().getGreatPeople().getPointsRequiredForGreatPerson(name); }
+                catch (Throwable unavailable) { /* unknown threshold */ }
+                // A city must not inherit another pool's zero-income row.
+                if (!breakdown.getAllNames().contains(name) && points != null && points == 0) continue;
+                if (!first) result.append(",");
+                first = false;
+                result.append("{\"name\":\"").append(esc(name)).append("\",\"points\":").append(points)
+                    .append(",\"rate\":").append(rates.get(name)).append(",\"threshold\":").append(threshold)
+                    .append(",\"scope\":").append(cityScope == null ? "null" : cityScope ? "\"city\"" : "\"civilization\"")
+                    .append(",\"sources\":[");
+                boolean sf = true;
+                for (int kind = 0; kind < 2; kind++) {
+                    List<GreatPersonPointsBreakdown.Entry> entries = kind == 0 ? breakdown.getBasePoints() : breakdown.getPercentBonuses();
+                    for (GreatPersonPointsBreakdown.Entry entry : entries) {
+                        if (!entry.getCounter().containsKey(name)) continue;
+                        if (!sf) result.append(",");
+                        sf = false;
+                        result.append("{\"source\":\"").append(esc(entry.getSource())).append("\",\"kind\":\"")
+                            .append(kind == 0 ? "base" : "percent").append("\",\"value\":").append(entry.getCounter().get(name)).append("}");
+                    }
+                }
+                result.append("]}");
+            }
+            return result.append("]").toString();
+        } catch (Throwable unavailable) { return "null"; }
     }
 
     /** Exact native costs, never a speculative cumulative queue ETA. */

@@ -115,3 +115,35 @@ def test_catalog_current_and_history_keep_acl(monkeypatch):
                 asyncio.run(s.game_state('active', Request({'type': 'http', 'headers': []}),
                                          turn=turn, snap=None, rfile=None, part=part))
             assert exc.value.status_code == 403
+
+
+def test_specialists_gp_native_only_and_null_zero_distinction(monkeypatch):
+    monkeypatch.setattr(s, '_remap_speed_for_engine', lambda save: None)
+    monkeypatch.setattr(s, '_player_id_to_name', lambda: {})
+    fields = {
+        'specialistDetails': [{'name': 'Scientist', 'assigned': 0, 'slots': 2,
+                               'color': [0, 0, 255], 'yields': {'Science': 5},
+                               'greatPersonPoints': {'Great Scientist': 3}}],
+        'greatPeople': [{'name': 'Great Scientist', 'points': 0, 'rate': 0,
+                         'threshold': None, 'scope': 'city', 'sources': []}],
+    }
+    for key, populated in fields.items():
+        for value in (populated, [], None):
+            monkeypatch.setattr(s, 'compute_income_native', lambda save: {
+                'Rome': {'cities': {'1,2': {key: value}}}})
+            save = save_with_city()
+            assert s._build_state(save, 'test')['cities'][0][key] == value
+            assert s._build_state(save, 'test', include_native=False)['cities'][0][key] is None
+        monkeypatch.setattr(s, 'compute_income_native', lambda save: None)
+        assert s._build_state(save_with_city(), 'test')['cities'][0][key] is None
+
+
+def test_specialists_gp_do_not_cross_city_or_owner(monkeypatch):
+    monkeypatch.setattr(s, '_remap_speed_for_engine', lambda save: None)
+    monkeypatch.setattr(s, '_player_id_to_name', lambda: {})
+    injected = {'specialistDetails': [{'name': 'foreign'}], 'greatPeople': [{'name': 'foreign'}]}
+    for native in ({'Greece': {'cities': {'1,2': injected}}},
+                   {'Rome': {'cities': {'9,9': injected}}}):
+        monkeypatch.setattr(s, 'compute_income_native', lambda save: native)
+        city = s._build_state(save_with_city(), 'test')['cities'][0]
+        assert city['specialistDetails'] is None and city['greatPeople'] is None

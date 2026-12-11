@@ -706,6 +706,8 @@ def _extract_cities(save: dict) -> list[dict]:
                 "construction": dict(queue[0]) if queue else None,
                 "productionQueue": queue,
                 "productionCatalog": None,
+                "specialistDetails": None,
+                "greatPeople": None,
                 "religion": _majority_religion(city),
                 "health": city.get("health", 0),
                 "buildings": list(built),
@@ -1280,7 +1282,7 @@ def _build_state(save: dict, game_id: str, *, expose_player_id: bool = False,
             cs = city_stats.get((city.get("owner"), f"{city.get('x')},{city.get('y')}"))
             if cs:
                 # Enrich only from this city's native record; no new access path.
-                for key in ("id", "productionQueue", "buildingDetails", "productionCatalog"):
+                for key in ("id", "productionQueue", "buildingDetails", "productionCatalog", "specialistDetails", "greatPeople"):
                     if key in cs:
                         city[key] = cs[key]
                 if "productionQueue" in cs:
