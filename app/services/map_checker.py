@@ -165,8 +165,8 @@ def check_map(
         x, y = pos.get("x", 0), pos.get("y", 0)
         tiles_dict[(x, y)] = tile
 
-        # Settler / Ranchero in civilian slot
-        if "civilianUnit" in tile and tile["civilianUnit"]["name"] in ("Settler", "Ranchero"):
+        # Settler / Ranchero / Aahkyayhkya Sai in civilian slot
+        if "civilianUnit" in tile and tile["civilianUnit"]["name"] in ("Settler", "Ranchero", "Aahkyayhkya Sai"):
             owner = tile["civilianUnit"]["owner"]
             if owner in game_nations and owner not in nations:
                 nations[owner] = {"x": x, "y": y}
