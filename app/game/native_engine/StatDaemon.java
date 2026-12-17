@@ -115,6 +115,35 @@ public class StatDaemon {
         return strategicResources;
     }
 
+    // Unit state is independent of economy: barbarians have no economy row but
+    // must use the same native embarkation rule (including water-walking uniques).
+    static void appendEmbarkedUnits(StringBuilder sb, GameInfo gi) {
+        sb.append("\"__embarkedUnits__\":{");
+        boolean firstCiv = true;
+        for (Civilization civ : gi.getCivilizations()) {
+            if (civ.isSpectator()) continue;
+            if (!firstCiv) sb.append(",");
+            firstCiv = false;
+            sb.append("\"").append(esc(civ.getCivName())).append("\":[");
+            boolean firstUnit = true;
+            java.util.Iterator<com.unciv.logic.map.mapunit.MapUnit> units =
+                civ.getUnits().getCivUnits().iterator();
+            while (units.hasNext()) {
+                com.unciv.logic.map.mapunit.MapUnit unit = units.next();
+                if (!unit.isEmbarked()) continue;
+                if (!firstUnit) sb.append(",");
+                firstUnit = false;
+                // Name distinguishes a land civilian from a naval escort on the
+                // same tile; owner+position alone incorrectly marks both embarked.
+                sb.append("{\"x\":").append((int) unit.getTile().getPosition().getX())
+                  .append(",\"y\":").append((int) unit.getTile().getPosition().getY())
+                  .append(",\"name\":\"").append(esc(unit.getName())).append("\"}");
+            }
+            sb.append("]");
+        }
+        sb.append("}");
+    }
+
     private static String dump(GameInfo gi) {
         List<String> strategic = getStrategicResources(gi);
         StringBuilder sb = new StringBuilder("STATS_JSON={");
@@ -193,32 +222,19 @@ public class StatDaemon {
                     } catch (Throwable e) { rv = 0; }
                     sb.append("\"").append(rt).append("\":").append(rv);
                 }
-                sb.append("},");
-
-                // Positions of this civ's embarked units (land units on water).
-                sb.append("\"embarked\":[");
-                boolean ef = true;
-                java.util.Iterator<com.unciv.logic.map.mapunit.MapUnit> uit =
-                    civ.getUnits().getCivUnits().iterator();
-                while (uit.hasNext()) {
-                    com.unciv.logic.map.mapunit.MapUnit u = uit.next();
-                    if (!u.isEmbarked()) continue;
-                    if (!ef) sb.append(",");
-                    ef = false;
-                    sb.append("\"").append(u.getTile().getPosition().getX())
-                      .append(",").append(u.getTile().getPosition().getY()).append("\"");
-                }
-                sb.append("]}");
+                sb.append("}}");
             } catch (Throwable t) {
                 // Leave this civ out; the caller falls back for it.
             }
         }
 
+        if (!first) sb.append(",");
+        appendEmbarkedUnits(sb, gi);
+
         // Per-tile real yield for owned tiles: the exact stats the owning city gets
         // from the tile (base + city/policy/religion/wonder bonuses), keyed by "x,y".
         // Neutral tiles are omitted (the frontend shows their base yield).
-        if (!first) sb.append(",");
-        sb.append("\"__tileYields__\":{");
+        sb.append(",\"__tileYields__\":{");
         boolean tyf = true;
         for (com.unciv.logic.map.tile.Tile t : gi.getTileMap().getTileList()) {
             City oc = t.getOwningCity();

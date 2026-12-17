@@ -50,6 +50,8 @@ public class StatDumper {
                 // Skip civs the engine can't compute (leave them to the caller's fallback).
             }
         }
+        if (!first) sb.append(",");
+        StatDaemon.appendEmbarkedUnits(sb, gi);
         sb.append("}");
         System.out.println(sb.toString());
         System.out.flush();

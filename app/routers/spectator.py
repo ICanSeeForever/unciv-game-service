@@ -1229,13 +1229,17 @@ def _build_state(save: dict, game_id: str, *, expose_player_id: bool = False,
         # {(owner, "x,y"): {growth, starve, production, strength}} from the native
         # engine, to overlay exact per-city plate numbers onto the city list below.
         city_stats: dict[tuple[str, str], dict] = {}
-        # {(owner, "x,y")} of embarked units (land units on water) — drives boat sprites.
-        embarked: set[tuple[str, str]] = set()
+        # Authoritative native unit state includes barbarians independently of
+        # economy rows. Match the unit name too: a naval escort can share its
+        # owner's tile with an embarked civilian without itself being embarked.
+        embarked = {
+            (owner, unit["x"], unit["y"], unit["name"])
+            for owner, rows in ((income or {}).get("__embarkedUnits__") or {}).items()
+            for unit in rows
+        }
         # Turn-snapshot ranking values (Demographics screen) from the save's statsHistory.
         demo_by_civ = _demographics_by_civ(save)
         for name, inc in (income or {}).items():
-            for xy in inc.get("embarked") or []:
-                embarked.add((name, xy))
             if name in civ_stats:
                 if "visibleTiles" in inc:
                     civ_stats[name]["visibleTiles"] = list(inc["visibleTiles"])
@@ -1309,7 +1313,7 @@ def _build_state(save: dict, game_id: str, *, expose_player_id: bool = False,
                 if no_resource is not None:
                     tile["realYieldWithoutResource"] = {k: int(v) for k, v in no_resource.items()}
         for unit in units:
-            if (unit.get("owner"), f"{unit.get('x')},{unit.get('y')}") in embarked:
+            if (unit.get("owner"), unit.get("x"), unit.get("y"), unit.get("name")) in embarked:
                 unit["embarked"] = True
     except Exception:  # partial/invalid native overlay is not a cacheable success
         income = None
