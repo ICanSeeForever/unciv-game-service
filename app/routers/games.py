@@ -9,7 +9,7 @@ import tarfile
 logger = logging.getLogger(__name__)
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.config import settings
 from app.game.fetcher import (
@@ -1206,7 +1206,9 @@ async def game_preview(game_id: str,
 
 class StartGameRequest(BaseModel):
     config: dict
-    max_attempts: int | None = None
+    # Core explicitly marks NEW duels; never infer mode from player count.
+    duel_wonder_policy: bool = False
+    max_attempts: int | None = Field(default=None, ge=1, le=1000)
     nochecks: bool = False
     noupdate: bool = False
     jar_url: str | None = None
@@ -1241,7 +1243,7 @@ async def start_game(body: StartGameRequest):
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     task = await create_task()
-    asyncio.create_task(_run_start_game(task, body))
+    task.worker = asyncio.create_task(_run_start_game(task, body))
     return {
         "task_id": task.id,
         "status_url": f"/tasks/{task.id}",
@@ -1252,7 +1254,8 @@ async def _run_start_game(task, body: StartGameRequest) -> None:
     import time as _time
     max_attempts = body.max_attempts or settings.max_start_attempts
     launcher = get_launcher(body.engine_variant) if body.engine_variant != "official" else get_launcher()
-    config = dict(body.config)
+    from copy import deepcopy
+    config = deepcopy(body.config)
 
     # Wait for exclusive slot — task stays pending until no other game is starting
     async with get_start_lock():
@@ -1292,6 +1295,11 @@ async def _run_start_game(task, body: StartGameRequest) -> None:
             except Exception as e:
                 await update_task(task, status=TaskStatus.failed, error=f"Ошибка подготовки рулсета: {e}", error_en=f"Ruleset preparation failed: {e}")
                 return
+
+        from app.services.creation_pipeline import policy_enabled, run_duel_creation
+        if policy_enabled(body):
+            await run_duel_creation(task, body, launcher, max_attempts)
+            return
 
         last_issues: list[str] = []
         last_issues_en: list[str] = []

@@ -80,6 +80,7 @@ def check_map(
     min_unique_luxuries: int | None = None,
     min_land_per_player: int | None = None,
     max_land_per_player: int | None = None,
+    legacy_duel_wonder_ban: bool = True,
 ) -> MapCheckResult:
     """Check map quality; returns MapCheckResult with issues list."""
     min_distance = min_distance if min_distance is not None else settings.expect_min_distance
@@ -274,7 +275,7 @@ def check_map(
         issues.append(f"Нации у края карты (≤1 тайла от границы): {', '.join(near_edge)}")
         issues_en.append(f"Civilizations near map edge (≤1 tile from boundary): {', '.join(near_edge)}")
     # Дуэль (ровно 2 игрока): бан сильных природных чудес — если есть, рестартим карту.
-    if player_count == 2 and banned_wonders_found:
+    if legacy_duel_wonder_ban and player_count == 2 and banned_wonders_found:
         issues.append(
             "Запрещённые для дуэли природные чудеса на карте: "
             + ", ".join(sorted(banned_wonders_found))

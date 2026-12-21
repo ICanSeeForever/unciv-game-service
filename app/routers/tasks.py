@@ -1,4 +1,9 @@
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Security
+from app.auth import _scheme
+from app.config import settings
+import secrets
+import asyncio
+from fastapi.responses import JSONResponse
 
 from app.services.task_manager import TaskStatus, get_task, list_tasks, update_task
 
@@ -34,6 +39,27 @@ async def task_status(task_id: str):
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
     return _task_dict(task)
+
+
+@router.get("/{task_id}/admin-log", include_in_schema=False)
+async def task_admin_log(task_id: str, api_key: str | None = Security(_scheme)):
+    # Internal service-to-service only. Unlike legacy task APIs this fails closed
+    # even when API_KEY is unset. Core applies human admin/nonparticipant ACL.
+    if not settings.api_key or not api_key or not secrets.compare_digest(api_key, settings.api_key):
+        raise HTTPException(status_code=401, detail="Invalid or missing API key")
+    task = await get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    # Cancellation status is immediate, but the worker still has to terminate
+    # native processes and drain the final private events. Core reads this endpoint
+    # once more on stop; settle first so failed/cancelled attempts are not lost.
+    if task.status == TaskStatus.cancelled and task.worker and not task.worker.done():
+        try:
+            await asyncio.wait_for(asyncio.shield(task.worker), timeout=10)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            pass
+    return JSONResponse({"task_id": task.id, "admin_log": task.admin_log},
+                        headers={"Cache-Control": "private, no-store", "Vary": "X-API-Key"})
 
 
 @router.post("/{task_id}/cancel", summary="Cancel a running task")

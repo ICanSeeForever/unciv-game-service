@@ -1,0 +1,149 @@
+{
+  "version": 1,
+  "replacements": {
+    "El Dorado": [
+      "Old Faithful",
+      "Grand Mesa",
+      "Cerro de Potosi"
+    ],
+    "Fountain of Youth": [
+      "Old Faithful",
+      "Grand Mesa",
+      "Cerro de Potosi"
+    ],
+    "Mount Fuji": [
+      "Grand Mesa",
+      "Cerro de Potosi"
+    ],
+    "Mount Kailash": [
+      "Old Faithful",
+      "Grand Mesa",
+      "Cerro de Potosi"
+    ],
+    "Mount Sinai": [
+      "Old Faithful",
+      "Grand Mesa",
+      "Cerro de Potosi",
+      "Barringer Crater"
+    ],
+    "Uluru": [
+      "Old Faithful",
+      "Grand Mesa",
+      "Cerro de Potosi",
+      "Barringer Crater"
+    ],
+    "Sri Pada": [
+      "Old Faithful",
+      "Grand Mesa",
+      "Cerro de Potosi",
+      "Rock of Gibraltar"
+    ]
+  },
+  "candidates": {
+    "Old Faithful": {
+      "occursOn": [
+        "Grassland",
+        "Plains",
+        "Tundra",
+        "Mountain"
+      ],
+      "turnsInto": "Mountain",
+      "uniques": [
+        "Must be adjacent to [0] [Coast] tiles",
+        "Must be adjacent to [0] to [4] [Mountain] tiles",
+        "Must be adjacent to [3] to [6] [Elevated] tiles",
+        "Must be adjacent to [0] to [3] [Desert] tiles",
+        "Must be adjacent to [0] to [3] [Tundra] tiles"
+      ],
+      "ownFaith": 0,
+      "noResource": true,
+      "minimumStartDistance": 6,
+      "groupSize": [
+        1,
+        1
+      ],
+      "spacingHeightDivisor": 5
+    },
+    "Grand Mesa": {
+      "occursOn": [
+        "Plains",
+        "Desert",
+        "Tundra"
+      ],
+      "turnsInto": "Mountain",
+      "uniques": [
+        "Must be adjacent to [0] [Coast] tiles",
+        "Must be adjacent to [0] [Grassland] tiles",
+        "Must be adjacent to [2] to [6] [Hill] tiles",
+        "Must be adjacent to [0] to [2] [Mountain] tiles"
+      ],
+      "ownFaith": 0,
+      "noResource": true,
+      "minimumStartDistance": 6,
+      "groupSize": [
+        1,
+        1
+      ],
+      "spacingHeightDivisor": 5
+    },
+    "Cerro de Potosi": {
+      "occursOn": [
+        "Plains",
+        "Mountain"
+      ],
+      "turnsInto": "Mountain",
+      "uniques": [
+        "Must be adjacent to [0] [Coast] tiles",
+        "Must be adjacent to [1] to [6] [Hill] tiles"
+      ],
+      "ownFaith": 0,
+      "noResource": true,
+      "minimumStartDistance": 6,
+      "groupSize": [
+        1,
+        1
+      ],
+      "spacingHeightDivisor": 5
+    },
+    "Barringer Crater": {
+      "occursOn": [
+        "Desert",
+        "Tundra"
+      ],
+      "turnsInto": "Mountain",
+      "uniques": [
+        "Must be adjacent to [0] [Coast] tiles",
+        "Must be adjacent to [0] [Grassland] tiles",
+        "Must be adjacent to [0] to [2] [Mountain] tiles",
+        "Must be adjacent to [0] to [4] [Elevated] tiles"
+      ],
+      "ownFaith": 0,
+      "noResource": true,
+      "minimumStartDistance": 6,
+      "groupSize": [
+        1,
+        1
+      ],
+      "spacingHeightDivisor": 5
+    },
+    "Rock of Gibraltar": {
+      "occursOn": [
+        "Grassland"
+      ],
+      "turnsInto": "Mountain",
+      "uniques": [
+        "Must be adjacent to [1] to [5] [Coast] tiles",
+        "Must be adjacent to [1] [Mountain] tiles",
+        "Neighboring tiles will convert to [Coast] <in tiles without [Mountain]>"
+      ],
+      "ownFaith": 0,
+      "noResource": true,
+      "minimumStartDistance": 6,
+      "groupSize": [
+        1,
+        1
+      ],
+      "spacingHeightDivisor": 5
+    }
+  }
+}

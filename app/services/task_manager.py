@@ -30,6 +30,13 @@ class Task:
 
     log_en: list[str] = field(default_factory=list)
     error_en: str | None = None
+    # Private creation audit: deliberately excluded from ordinary task serializers.
+    admin_log: list[dict] = field(default_factory=list)
+    worker: asyncio.Task | None = field(default=None, repr=False, compare=False)
+
+    def add_admin_event(self, event: dict) -> None:
+        self.admin_log.append({**event, "label": "Admin log", "attempt": self.attempt})
+        self.updated_at = time.time()
 
     def add_log(self, msg: str, en: str | None = None) -> None:
         self.log.append(msg)
