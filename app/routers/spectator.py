@@ -643,17 +643,6 @@ def _unbox_save(o) -> None:
                 _unbox_save(v)
 
 
-def _majority_religion(city: dict) -> str | None:
-    """City's majority religion = highest religious pressure (Unciv getMajorityReligion)."""
-    pressures = ((city.get("religion") or {}).get("pressures")) or {}
-    # Old libGDX saves box numbers as {"class": ..., "value": N} instead of a plain int.
-    nums = {k: _unbox_num(v) for k, v in pressures.items()}
-    if not nums:
-        return None
-    name, value = max(nums.items(), key=lambda kv: kv[1])
-    return name if value > 0 else None
-
-
 def _city_positions(positions) -> list[dict]:
     return [{"x": p.get("x", 0), "y": p.get("y", 0)}
             for p in (positions or []) if isinstance(p, dict)]
@@ -708,7 +697,11 @@ def _extract_cities(save: dict) -> list[dict]:
                 "productionCatalog": None,
                 "specialistDetails": None,
                 "greatPeople": None,
-                "religion": _majority_religion(city),
+                # Only the native follower allocation can determine majority religion.
+                # Largest raw pressure may have no majority (or represent atheism).
+                "religion": None,
+                "borderExpansion": None,
+                "religionDetails": None,
                 "health": city.get("health", 0),
                 "buildings": list(built),
                 "buildingDetails": [
@@ -1286,7 +1279,8 @@ def _build_state(save: dict, game_id: str, *, expose_player_id: bool = False,
             cs = city_stats.get((city.get("owner"), f"{city.get('x')},{city.get('y')}"))
             if cs:
                 # Enrich only from this city's native record; no new access path.
-                for key in ("id", "productionQueue", "buildingDetails", "productionCatalog", "specialistDetails", "greatPeople"):
+                for key in ("id", "productionQueue", "buildingDetails", "productionCatalog", "specialistDetails", "greatPeople",
+                            "religion", "borderExpansion", "religionDetails"):
                     if key in cs:
                         city[key] = cs[key]
                 if "productionQueue" in cs:

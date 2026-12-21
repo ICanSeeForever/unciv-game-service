@@ -147,3 +147,53 @@ def test_specialists_gp_do_not_cross_city_or_owner(monkeypatch):
         monkeypatch.setattr(s, 'compute_income_native', lambda save: native)
         city = s._build_state(save_with_city(), 'test')['cities'][0]
         assert city['specialistDetails'] is None and city['greatPeople'] is None
+
+
+def test_raw_pressure_never_becomes_majority():
+    for pressures in ({'Atheism': 1000, 'Sun': 100}, {'Sun': 1000, 'Moon': 900, 'Stars': 800},
+                      {'Sun': {'class': 'java.lang.Integer', 'value': 1000}}, {}):
+        city = s._extract_cities(save_with_city(religion={'pressures': pressures}))[0]
+        assert city['religion'] is None
+        assert city['religionDetails'] is None and city['borderExpansion'] is None
+
+
+def test_borders_religion_native_only_zero_empty_unknown(monkeypatch):
+    monkeypatch.setattr(s, '_remap_speed_for_engine', lambda save: None)
+    monkeypatch.setattr(s, '_player_id_to_name', lambda: {})
+    borders = {'storedCulture': 0, 'culturePerTurn': 0, 'cultureToNextTile': 18,
+               'turns': None, 'hasChoosableTiles': False, 'nextTile': None}
+    none = {'enabled': True, 'majority': None, 'holyCityOf': None,
+            'blockedHolyCity': False, 'religions': []}
+    holy = {'name': '<mod religion>', 'displayName': 'Custom faith', 'iconName': 'Pantheon'}
+    details = {**none, 'majority': holy, 'holyCityOf': holy, 'blockedHolyCity': True,
+               'religions': [{**holy, 'followers': 0, 'pressure': 900,
+                              'pressurePerTurn': 0, 'hasPressure': False}]}
+    for religion in (none, details, None):
+        for border in (borders, {**borders, 'cultureToNextTile': None}, None):
+            native = {'religion': holy['name'] if religion is details else None,
+                      'religionDetails': religion, 'borderExpansion': border}
+            monkeypatch.setattr(s, 'compute_income_native', lambda save: {'Rome': {'cities': {'1,2': native}}})
+            save = save_with_city(religion={'pressures': {'Wrong': 999999}})
+            city = s._build_state(save, 'test')['cities'][0]
+            for key, value in native.items():
+                assert city[key] == value
+                assert s._build_state(save, 'test', include_native=False)['cities'][0][key] is None
+            assert save['civilizations'][0]['cities'][0]['religion']['pressures'] == {'Wrong': 999999}
+    monkeypatch.setattr(s, 'compute_income_native', lambda save: None)
+    city = s._build_state(save_with_city(), 'test')['cities'][0]
+    assert all(city[k] is None for k in ('religion', 'religionDetails', 'borderExpansion'))
+
+
+def test_border_religion_overlay_capture_and_city_owner_isolation(monkeypatch):
+    monkeypatch.setattr(s, '_remap_speed_for_engine', lambda save: None)
+    monkeypatch.setattr(s, '_player_id_to_name', lambda: {})
+    injected = {'religion': 'Sun', 'religionDetails': {'majority': 'Sun'}, 'borderExpansion': {'turns': 1}}
+    for native in ({'Greece': {'cities': {'1,2': injected}}}, {'Rome': {'cities': {'9,9': injected}}}):
+        monkeypatch.setattr(s, 'compute_income_native', lambda save: native)
+        city = s._build_state(save_with_city(), 'test')['cities'][0]
+        assert all(city[k] is None for k in injected)
+    # Captured city's persistent ID must not permit reading the previous owner's record.
+    save = save_with_city(); save['civilizations'][0]['civName'] = 'Greece'
+    monkeypatch.setattr(s, 'compute_income_native', lambda save: {'Rome': {'cities': {'1,2': injected}}})
+    city = s._build_state(save, 'test')['cities'][0]
+    assert city['id'] == 'city-uuid' and all(city[k] is None for k in injected)

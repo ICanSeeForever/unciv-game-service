@@ -324,7 +324,76 @@ public class StatDaemon {
         sb.append(",\"productionCatalog\":").append(productionCatalog(c));
         sb.append(",\"specialistDetails\":").append(specialistDetails(c));
         sb.append(",\"greatPeople\":").append(greatPeople(c));
+        sb.append(",\"borderExpansion\":").append(borderExpansion(c));
+        sb.append(",\"religionDetails\":").append(religionDetails(c));
+        try { sb.append(",\"religion\":").append(jsonString(c.getReligion().getMajorityReligionName())); }
+        catch (Throwable unavailable) { sb.append(",\"religion\":null"); }
         sb.append("}");
+    }
+
+    /** Exact read-only CityStatsTable / CityScreen expansion projection. Choosing a
+     * tile only ranks candidates; it does not claim one, consume culture or advance RNG. */
+    private static String borderExpansion(City c) {
+        try {
+            var expansion = c.getExpansion();
+            int stored = expansion.getCultureStored();
+            int threshold = expansion.getCultureToNextTile();
+            float rate = c.getCityStats().getCurrentCityStats().getCulture();
+            if (!Float.isFinite(rate)) return "null";
+            boolean choosable = expansion.getChoosableTiles().iterator().hasNext();
+            // Kotlin CityStatsTable uses Int / Float and clamps at one, even if ready.
+            Integer turns = rate > 0 && choosable
+                ? Math.max(1, (int) Math.ceil((threshold - stored) / rate)) : null;
+            var tile = expansion.chooseNewTileToOwn();
+            return "{\"storedCulture\":" + stored + ",\"culturePerTurn\":" + rate
+                + ",\"cultureToNextTile\":" + threshold + ",\"turns\":" + turns
+                + ",\"hasChoosableTiles\":" + choosable + ",\"nextTile\":"
+                + (tile == null ? "null" : "{\"x\":" + Math.round(tile.getPosition().getX())
+                    + ",\"y\":" + Math.round(tile.getPosition().getY()) + "}") + "}";
+        } catch (Throwable unavailable) { return "null"; }
+    }
+
+    private static String jsonString(String value) {
+        return value == null ? "null" : "\"" + esc(value) + "\"";
+    }
+
+    private static String religionIdentity(com.unciv.models.Religion religion) {
+        return religion == null ? "null" : "{\"name\":" + jsonString(religion.getName())
+            + ",\"displayName\":" + jsonString(religion.getReligionDisplayName())
+            + ",\"iconName\":" + jsonString(religion.getIconName()) + "}";
+    }
+
+    /** CityReligionInfoTable: followers (native order, descending count) and incoming
+     * per-turn pressure. Accumulated pressure is separate, never a majority heuristic. */
+    private static String religionDetails(City c) {
+        try {
+            var manager = c.getReligion();
+            var followers = manager.getNumberOfFollowers();
+            var pressures = manager.getPressures();
+            var incoming = manager.getPressuresFromSurroundingCities();
+            var religions = c.getCiv().getGameInfo().getReligions();
+            List<String> names = new ArrayList<>(followers.keySet());
+            names.sort((a, b) -> Integer.compare(followers.get(b), followers.get(a)));
+            StringBuilder sb = new StringBuilder("{\"enabled\":")
+                .append(c.getCiv().getGameInfo().isReligionEnabled())
+                .append(",\"majority\":").append(religionIdentity(manager.getMajorityReligion()))
+                .append(",\"holyCityOf\":").append(religionIdentity(religions.get(manager.getReligionThisIsTheHolyCityOf())))
+                .append(",\"blockedHolyCity\":").append(manager.isBlockedHolyCity())
+                .append(",\"religions\":[");
+            boolean first = true;
+            for (String name : names) {
+                var religion = religions.get(name);
+                if (religion == null) return "null"; // Incomplete ruleset, not invented metadata.
+                if (!first) sb.append(","); first = false;
+                String identity = religionIdentity(religion);
+                sb.append(identity, 0, identity.length()-1)
+                    .append(",\"followers\":").append(followers.get(name))
+                    .append(",\"pressure\":").append(pressures.get(name))
+                    .append(",\"pressurePerTurn\":").append(incoming.get(name))
+                    .append(",\"hasPressure\":").append(incoming.containsKey(name)).append("}");
+            }
+            return sb.append("]}").toString();
+        } catch (Throwable unavailable) { return "null"; }
     }
 
     /** Native SpecialistAllocationTable values: city-wide slots and modified per-person
