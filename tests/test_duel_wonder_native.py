@@ -17,18 +17,21 @@ pytestmark = pytest.mark.skipif(not os.environ.get("DUEL_TEST_JAR"),
                                 reason="opt-in exact installed JAR test")
 
 
+@pytest.mark.parametrize("ruleset", os.environ.get("DUEL_TEST_RULESETS",
+    os.environ.get("DUEL_TEST_RULESET", "Civ V - Gods & Kings")).split("|"))
 @pytest.mark.asyncio
-async def test_real_native_precheck_replace_roundtrip_finalcheck():
+async def test_real_native_precheck_replace_roundtrip_finalcheck(ruleset):
     from app.services.map_checker import check_map
     config = {
         "gameParameters": {
             "difficulty": "Prince", "speed": "Standard",
-            "baseRuleset": os.environ.get("DUEL_TEST_RULESET", "Civ V - Gods & Kings"),
+            "baseRuleset": ruleset,
             "players": [
                 {"chosenCiv": "Rome", "playerType": "Human", "playerId": "00000000-0000-0000-0000-000000000001"},
                 {"chosenCiv": "Egypt", "playerType": "Human", "playerId": "00000000-0000-0000-0000-000000000002"},
+                {"chosenCiv": "Spectator", "playerType": "Human", "playerId": "00000000-0000-0000-0000-000000000003"},
             ],
-            "numberOfCityStates": 0, "isOnlineMultiplayer": False, "noBarbarians": True,
+            "numberOfCityStates": 4, "isOnlineMultiplayer": False, "noBarbarians": False,
         },
         "mapParameters": {
             "type": "Pangaea", "shape": "Rectangular",
@@ -41,8 +44,17 @@ async def test_real_native_precheck_replace_roundtrip_finalcheck():
                   min_unique_luxuries=0, min_land_per_player=0,
                   max_land_per_player=100000)
     async with DuelStagedGenerator(jar_path=os.environ["DUEL_TEST_JAR"]) as generator:
-        for seed in range(982, 987):
-            stage = await generator.stage(config, seed=seed)
+        for seed in range(982, 1012):
+            try:
+                stage = await generator.stage(config, seed=seed)
+            except DuelWonderRetry:
+                continue
+            names = {c["civName"] for c in stage._staged["civilizations"]}
+            assert {"Rome", "Egypt", "Spectator", "Barbarians"} <= names
+            assert len(names - {"Rome", "Egypt", "Spectator", "Barbarians"}) == 4
+            if not any(t.get("naturalWonder") in SOURCE_ORDER
+                       for t in stage._staged["tileMap"]["tileList"]):
+                continue
             assert all(not c.get("naturalWonders") and not c.get("exploredTiles")
                        for c in stage._staged["civilizations"])
             assert all(not t.get("civilianUnit") and not t.get("militaryUnit")
@@ -55,7 +67,10 @@ async def test_real_native_precheck_replace_roundtrip_finalcheck():
                 continue
             post = check_map(stage.checker_save, legacy_duel_wonder_ban=False, **bounds)
             assert post.ok, post.issues
+            assert all(not c.get("naturalWonders") and not c.get("exploredTiles")
+                       for c in stage._staged["civilizations"])
             final = await stage.finalize()
+            assert {c["civName"] for c in final.save_dict["civilizations"]} == names
             checked = check_map(final.save_dict, **bounds)
             assert checked.ok, checked.issues
             assert not any(t.get("naturalWonder") in SOURCE_ORDER

@@ -48,6 +48,7 @@ public final class DuelWonder {
             TileMap current=shadow(original,ruleset);
             Map<String,List<String>> initial=groups(current,ruleset);
             Map<String,Origin> origins=new LinkedHashMap<>();
+            Set<String> footprintKeys=new HashSet<>();
             Map<String,JsonValue> plans=new LinkedHashMap<>();
             Set<String> pending=new LinkedHashSet<>();
             for(JsonValue source:sources) {
@@ -63,14 +64,18 @@ public final class DuelWonder {
             for(Map.Entry<String,List<String>> group:initial.entrySet()) {
                 String name=group.getKey();
                 require(!forbidden.contains(name)||plans.containsKey(name),"unlisted_forbidden:"+name);
+                footprintKeys.addAll(group.getValue());
+                // Untouched allowed wonders are not new placements. Do not infer
+                // erased provenance or reapply generator eligibility to them.
+                if(!plans.containsKey(name)) continue;
                 Terrain wonder=terrain(ruleset,name);
                 for(String key:group.getValue()) {
                     Origin origin=origin(wonder,at(current,key));
                     origins.put(key,origin); provenance.addChild(origin.json(key));
                 }
             }
-            // Initial global checks catch malformed duplicate/group/spacing input before any mutation.
-            validate(current,ruleset,origins,pending,Collections.emptySet());
+            // Global checks are structural: duplicates/groups/footprints, not eligibility.
+            validate(current,ruleset,origins,footprintKeys,pending,Collections.emptySet());
             Map<String,String> protectedState=protectedState(original);
             for(Map.Entry<String,JsonValue> plan:plans.entrySet()) {
                 String source=plan.getKey();
@@ -90,6 +95,7 @@ public final class DuelWonder {
                             Tile tile=at(candidateMap,key);
                             require(source.equals(tile.getNaturalWonder()),"source_changed");
                             require(!protectedTile(tile),"source_protected");
+                            require(tile.getResource()==null,"resource_at_wonder:"+key);
                             tile.setNaturalWonder(null);
                             tile.setTerrainTransients();
                         }
@@ -108,7 +114,7 @@ public final class DuelWonder {
                         for(Map.Entry<String,String> w:beforeWonders.entrySet())
                             require(w.getValue().equals(state(at(candidateMap,w.getKey()))),"other_wonder_changed:"+w.getKey());
                         Set<String> nextPending=new LinkedHashSet<>(pending); nextPending.remove(source);
-                        validate(candidateMap,ruleset,origins,nextPending,Collections.emptySet());
+                        validate(candidateMap,ruleset,origins,footprintKeys,nextPending,Collections.emptySet());
                         JsonValue neighborChanges=arr();
                         for(Tile before:current.getValues()) {
                             String position=key(before);
@@ -130,7 +136,7 @@ public final class DuelWonder {
                 }
                 require(accepted,"candidates_exhausted:"+source);
             }
-            validate(current,ruleset,origins,Collections.emptySet(),forbidden);
+            validate(current,ruleset,origins,footprintKeys,Collections.emptySet(),forbidden);
             put(report,"success",true); put(report,"retryWholeMap",false);
             put(report,"reason","native_final_validation_passed");
             put(report,"sourceCount",plans.size());
@@ -158,16 +164,26 @@ public final class DuelWonder {
             finalMap.getStartingLocations().addAll(original.getStartingLocations());
             finalMap.setStartingLocationsTransients();
             Map<String,Origin> origins=new LinkedHashMap<>();
+            Set<String> footprintKeys=new HashSet<>();
             for(Map.Entry<String,List<String>> group:groups(original,ruleset).entrySet())
-                for(String key:group.getValue())
-                    origins.put(key,origin(terrain(ruleset,group.getKey()),at(original,key)));
+                for(String key:group.getValue()) {
+                    footprintKeys.add(key);
+                    if(!group.getKey().equals(at(expected,key).getNaturalWonder()))
+                        origins.put(key,origin(terrain(ruleset,group.getKey()),at(original,key)));
+                }
             Map<String,List<String>> expectedGroups=groups(expected,ruleset);
             Map<String,List<String>> actualGroups=groups(finalMap,ruleset);
             require(expectedGroups.keySet().equals(actualGroups.keySet()),"final_wonder_names_changed");
-            for(String name:expectedGroups.keySet())
+            for(String name:expectedGroups.keySet()) {
                 require(new HashSet<>(expectedGroups.get(name)).equals(new HashSet<>(actualGroups.get(name))),
                         "final_wonder_footprint_changed:"+name);
-            validate(finalMap,ruleset,origins,Collections.emptySet(),forbidden);
+                // Startup/load must not alter validated wonder terrain/resources.
+                // This is identity preservation, not re-placement of allowed wonders.
+                for(String key:expectedGroups.get(name))
+                    require(state(at(expected,key)).equals(state(at(finalMap,key))),
+                            "final_wonder_tile_changed:"+key);
+            }
+            validate(finalMap,ruleset,origins,footprintKeys,Collections.emptySet(),forbidden);
             put(report,"success",true); put(report,"retryWholeMap",false);
             put(report,"reason","post_initialization_native_validation_passed");
         } catch(Rejected e) {
@@ -200,16 +216,13 @@ public final class DuelWonder {
     }
     private static void eligible(Terrain wonder,Tile tile,Origin origin) {
         require(origin!=null,"missing_original_provenance:"+key(tile));
-        require(tile.getResource()==null,"resource_at_wonder:"+key(tile));
-        require(!protectedTile(tile),"protected_wonder:"+key(tile));
-        for(Set<Tile> starts:tile.getTileMap().getStartingLocationsByNation().values())
-            for(Tile start:starts)
-                require(!within(tile,start,5),"start_distance_5:"+key(tile));
+        // Eligibility is terrain-only. Collision safety is checked transactionally
+        // against the pre-placement protected cells, including exact start tiles.
         require(origin.skip || wonder.getOccursOn().contains(origin.lastTerrain),"occursOn:"+key(tile));
         require(NaturalWonderGenerator.Companion.fitsTerrainUniques(wonder,tile),"fitsTerrainUniques:"+key(tile));
     }
     private static void validate(TileMap map,Ruleset ruleset,Map<String,Origin> origins,
-                                 Set<String> pending,Set<String> forbidden) {
+                                 Set<String> footprintKeys,Set<String> pending,Set<String> forbidden) {
         Map<String,List<String>> groups=groups(map,ruleset);
         Set<String> occupied=new HashSet<>();
         for(Map.Entry<String,List<String>> g:groups.entrySet()) {
@@ -217,15 +230,11 @@ public final class DuelWonder {
             Terrain wonder=terrain(ruleset,g.getKey());
             for(String key:g.getValue()) {
                 occupied.add(key);
-                if(!pending.contains(g.getKey())) eligible(wonder,at(map,key),origins.get(key));
+                if(origins.containsKey(key) && !pending.contains(g.getKey()))
+                    eligible(wonder,at(map,key),origins.get(key));
             }
         }
-        require(occupied.equals(origins.keySet()),"wonder_footprint_changed");
-        int distance=map.getMapParameters().getMapSize().getHeight()/5;
-        List<Map.Entry<String,List<String>>> entries=new ArrayList<>(groups.entrySet());
-        for(int i=0;i<entries.size();i++) for(int j=i+1;j<entries.size();j++)
-            for(String a:entries.get(i).getValue()) for(String b:entries.get(j).getValue())
-                require(!within(at(map,a),at(map,b),distance),"wonder_spacing:"+a+":"+b);
+        require(occupied.equals(footprintKeys),"wonder_footprint_changed");
     }
     private static Map<String,List<String>> groups(TileMap map,Ruleset ruleset) {
         Map<String,List<String>> result=new LinkedHashMap<>();
@@ -289,12 +298,6 @@ public final class DuelWonder {
             tile.getImprovementIsPillaged()+"|"+tile.getImprovementInProgress()+"|"+tile.getTurnsToImprovement()+"|"+
             tile.getRoadStatus()+"|"+tile.getRoadIsPillaged()+"|"+tile.getHasBottomRiver()+"|"+
             tile.getHasBottomLeftRiver()+"|"+tile.getHasBottomRightRiver()+"|"+rivers;
-    }
-    private static boolean within(Tile a,Tile b,int distance) {
-        // Use the generator's native radius enumeration, including world wrap and clipped edges.
-        for(Iterator<Tile> it=a.getTilesInDistance(distance).iterator();it.hasNext();)
-            if(key(it.next()).equals(key(b))) return true;
-        return false;
     }
     private static Terrain terrain(Ruleset ruleset,String name) {
         Terrain t=ruleset.getTerrains().get(name);

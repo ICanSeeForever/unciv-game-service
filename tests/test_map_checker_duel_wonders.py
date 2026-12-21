@@ -56,3 +56,12 @@ def test_three_players_with_wonder_not_flagged():
     # Не дуэль (3 игрока) — чудо разрешено, issue не добавляется.
     res = check_map(_save([("Rome", 0, 0), ("Egypt", 10, 0), ("India", 5, 5)], "El Dorado"))
     assert not _has_wonder_issue(res)
+
+
+def test_terrain_only_policy_does_not_disable_duel_start_distances():
+    save = _save([("Rome", 0, 0), ("Egypt", 10, 0)], "Great Barrier Reef")
+    for bounds, issue in (({"min_distance": 50, "max_distance": 100}, "Мин. дистанция"),
+                          ({"min_distance": 0, "max_distance": 1}, "Макс. дистанция")):
+        result = check_map(save, legacy_duel_wonder_ban=False, **bounds)
+        assert not result.ok
+        assert any(issue in item for item in result.issues)

@@ -18,6 +18,7 @@ import com.unciv.models.metadata.GameSetupInfo;
 import com.unciv.models.metadata.Player;
 import com.unciv.models.ruleset.Ruleset;
 import com.unciv.models.ruleset.RulesetCache;
+import com.unciv.models.ruleset.nation.Nation;
 import com.unciv.models.ruleset.unique.GameContext;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -218,7 +219,7 @@ public final class DuelStaging {
         if (gi.getTurns() != 0) throw new IllegalArgumentException("Checkpoint is not turn zero");
     }
 
-    private static void requireStarts(GameInfo gi) throws Exception {
+    private static void requireStarts(GameInfo gi, Ruleset rules) throws Exception {
         Set<String> seen = new HashSet<>();
         JsonValue map = new JsonReader().parse(json().toJson(gi.getTileMap()));
         JsonValue starts = map.get("startingLocations");
@@ -229,7 +230,12 @@ public final class DuelStaging {
             }
         }
         for (Civilization civ : gi.getCivilizations()) {
-            if (!civ.isBarbarian() && !civ.isSpectator() && !seen.contains(civ.getCivName()))
+            // Civilization's cached flags are transient and false after deserialize.
+            // Resolve the effective Nation without initializing visibility or units.
+            Nation nation = rules.getNations().get(civ.getCivName());
+            if (nation == null)
+                throw new IllegalArgumentException("Missing nation in effective ruleset: " + civ.getCivName());
+            if (!nation.isBarbarian() && !nation.isSpectator() && !seen.contains(civ.getCivName()))
                 throw new IllegalArgumentException("Map generator did not place a start for " + civ.getCivName());
         }
     }
@@ -257,7 +263,7 @@ public final class DuelStaging {
         field(GameStarter.class, "tileMap").set(s, map);
         invoke(s, "addCivilizations", new Class<?>[] {List.class}, chosen);
         requirePristine(gi);
-        try { requireStarts(gi); }
+        try { requireStarts(gi, rules); }
         catch (IllegalArgumentException invalidMap) { throw new StageRejected(invalidMap.getMessage()); }
         JsonValue root = new JsonReader().parse(json().toJson(gi));
         JsonValue meta = new JsonValue(JsonValue.ValueType.object);
@@ -298,10 +304,10 @@ public final class DuelStaging {
         if (!meta.getString("gameId").equals(gi.getGameId()))
             throw new IllegalArgumentException("Checkpoint gameId changed");
         requirePristine(gi);
-        requireStarts(gi);
+        Ruleset rules = RulesetCache.INSTANCE.getComplexRuleset(gi.getGameParameters());
+        requireStarts(gi, rules);
         TileMap map = gi.getTileMap();
         GameSetupInfo setup = new GameSetupInfo(gi.getGameParameters(), map.getMapParameters());
-        Ruleset rules = RulesetCache.INSTANCE.getComplexRuleset(gi.getGameParameters());
         GameStarter s = starter(setup, gi, rules);
         restoreRng(s, meta.get("rng"));
         field(GameStarter.class, "tileMap").set(s, map);
@@ -327,6 +333,12 @@ public final class DuelStaging {
         }
         invoke(s, "addPlayerIntros");
         gi.getGameParameters().setVictoryTypes(new ArrayList<>(gi.getRuleset().getVictories().keySet()));
+        // Spectators have no starting units to trigger a sight refresh. Their
+        // initial pre-unit refresh could not meet still-defeated civilizations;
+        // settle native first contacts now, not during the save reload below.
+        // This is deliberately AFTER pristine validation and all startup phases.
+        for (Civilization civ : gi.getCivilizations())
+            if (civ.isSpectator()) civ.getCache().updateViewableTiles(null);
         String payload = UncivFiles.Companion.gameInfoToString(gi, true, true);
         GameInfo reloaded = UncivFiles.Companion.gameInfoFromString(payload);
         JsonValue beforeReload = new JsonReader().parse(json().toJson(gi));

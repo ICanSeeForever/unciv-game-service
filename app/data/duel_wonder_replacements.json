@@ -57,12 +57,10 @@
       ],
       "ownFaith": 0,
       "noResource": true,
-      "minimumStartDistance": 6,
       "groupSize": [
         1,
         1
-      ],
-      "spacingHeightDivisor": 5
+      ]
     },
     "Grand Mesa": {
       "occursOn": [
@@ -79,12 +77,10 @@
       ],
       "ownFaith": 0,
       "noResource": true,
-      "minimumStartDistance": 6,
       "groupSize": [
         1,
         1
-      ],
-      "spacingHeightDivisor": 5
+      ]
     },
     "Cerro de Potosi": {
       "occursOn": [
@@ -98,12 +94,10 @@
       ],
       "ownFaith": 0,
       "noResource": true,
-      "minimumStartDistance": 6,
       "groupSize": [
         1,
         1
-      ],
-      "spacingHeightDivisor": 5
+      ]
     },
     "Barringer Crater": {
       "occursOn": [
@@ -119,12 +113,10 @@
       ],
       "ownFaith": 0,
       "noResource": true,
-      "minimumStartDistance": 6,
       "groupSize": [
         1,
         1
-      ],
-      "spacingHeightDivisor": 5
+      ]
     },
     "Rock of Gibraltar": {
       "occursOn": [
@@ -138,12 +130,10 @@
       ],
       "ownFaith": 0,
       "noResource": true,
-      "minimumStartDistance": 6,
       "groupSize": [
         1,
         1
-      ],
-      "spacingHeightDivisor": 5
+      ]
     }
   }
 }

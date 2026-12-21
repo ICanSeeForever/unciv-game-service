@@ -95,12 +95,12 @@ public final class DuelWonderTest {
         m=map("Mount Sinai");
         m.getStartingLocations().add(new TileMap.StartingLocation(new HexCoord(5,0),"Test",TileMap.StartingLocation.Usage.Normal));
         r=apply(m,"Mount Sinai","Barringer Crater");
-        check(r.map==null,"start_distance_5_inclusive");
+        check(r.map!=null,"replacement_near_major_start_allowed");
 
         m=map("Mount Sinai");
-        m.getStartingLocations().add(new TileMap.StartingLocation(new HexCoord(6,0),"Test",TileMap.StartingLocation.Usage.Normal));
+        m.getStartingLocations().add(new TileMap.StartingLocation(new HexCoord(1,0),"City State",TileMap.StartingLocation.Usage.Normal));
         r=apply(m,"Mount Sinai","Barringer Crater");
-        check(r.map!=null,"start_distance_6_allowed");
+        check(r.map!=null,"replacement_adjacent_city_state_start_allowed");
 
         m=map("Mount Sinai"); m.get(0,0).setImprovement("Test improvement");
         r=apply(m,"Mount Sinai","Barringer Crater");
@@ -113,8 +113,9 @@ public final class DuelWonderTest {
 
         m=map("Mount Sinai");
         NaturalWonderGenerator.Companion.placeNaturalWonder(rules.getTerrains().get("Barringer Crater"),m.get(2,0));
-        r=apply(m,"Mount Sinai","Old Faithful");
-        check(r.map==null && r.report.getString("reason").startsWith("wonder_spacing"),"spacing_all_groups");
+        hill(m,0,1);
+        r=apply(m,"Mount Sinai","Cerro de Potosi");
+        check(r.map!=null,"nearby_distinct_wonders_allowed_without_spacing");
 
         m=map("Mount Sinai");
         r=apply(m,"Mount Sinai","Great Barrier Reef");
@@ -159,7 +160,8 @@ public final class DuelWonderTest {
         terrain(m,-1,0,"Lakes"); terrain(m,-2,0,"Lakes"); terrain(m,-3,0,"Lakes");
         NaturalWonderGenerator.Companion.placeNaturalWonder(rules.getTerrains().get("Barringer Crater"),m.get(-4,0));
         r=apply(m,"Sri Pada","Rock of Gibraltar");
-        check(r.map==null && r.report.get("attempts").get(0).getString("reason").equals("fitsTerrainUniques:-4,0"),"final_validation_retained_wonder_after_lake_recursion");
+        check(r.map!=null,"untouched_wonder_not_blanket_revalidated_after_neighbor_conversion");
+        check("Barringer Crater".equals(r.map.get(-4,0).getNaturalWonder()),"untouched_wonder_preserved_after_neighbor_conversion");
 
         m=map(null);
         for(Tile tile:m.getValues()) tile.setBaseTerrain(rules.getTerrains().get("Ocean"));
@@ -176,7 +178,7 @@ public final class DuelWonderTest {
         NaturalWonderGenerator.Companion.placeNaturalWonder(rules.getTerrains().get("Great Barrier Reef"),m.get(0,0));
         NaturalWonderGenerator.Companion.placeNaturalWonder(rules.getTerrains().get("Great Barrier Reef"),m.get(1,0));
         r=apply(m,null);
-        check(r.map==null && r.report.getString("reason").startsWith("fitsTerrainUniques"),"native_latitude_not_omitted");
+        check(r.map!=null,"untouched_Reef_not_blanket_revalidated_for_latitude");
 
         m=map("Fountain of Youth"); hill(m,1,0);
         r=apply(m,"Fountain of Youth","Cerro de Potosi");
@@ -193,13 +195,82 @@ public final class DuelWonderTest {
         m=map(null); terrain(m,0,0,"Grassland"); terrain(m,1,0,"Coast"); terrain(m,0,1,"Mountain");
         NaturalWonderGenerator.Companion.placeNaturalWonder(rules.getTerrains().get("Rock of Gibraltar"),m.get(0,0));
         r=apply(m,null);
-        check(r.map!=null && !r.report.get("provenance").get(0).getBoolean("occursOnSkipped"),
-            "singleton_occursOn_known_even_with_neighbor_conversion");
+        check(r.map!=null && r.report.get("provenance").size==0,
+            "untouched_wonder_needs_no_original_provenance");
 
         m=map("Sri Pada"); terrain(m,1,0,"Coast"); terrain(m,0,1,"Mountain"); terrain(m,-1,0,"Lakes");
         r=apply(m,"Sri Pada","Rock of Gibraltar");
         check(r.map!=null && r.report.get("attempts").get(0).get("neighborChanges").size>0,
             "successful_neighbor_changes_audited");
+
+        // Exact collision safety, distinct from proximity eligibility.
+        m=map("Mount Sinai");
+        m.getStartingLocations().add(new TileMap.StartingLocation(new HexCoord(0,0),"Rome",TileMap.StartingLocation.Usage.Normal));
+        r=apply(m,"Mount Sinai","Barringer Crater");
+        check(r.map==null && r.report.get("attempts").get(0).getString("reason").startsWith("protected_tile_changed"),"exact_source_start_collision_rejected");
+        check("Mount Sinai".equals(m.get(0,0).getNaturalWonder()),"start_collision_input_unchanged");
+
+        for(String occupant:Arrays.asList("start","unit","city")) {
+            m=map("Sri Pada"); terrain(m,1,0,"Coast"); terrain(m,0,1,"Mountain");
+            terrain(m,-1,0,"Lakes"); terrain(m,-2,0,"Lakes");
+            if(occupant.equals("start"))
+                m.getStartingLocations().add(new TileMap.StartingLocation(new HexCoord(-2,0),"City State",TileMap.StartingLocation.Usage.Normal));
+            else if(occupant.equals("unit")) {
+                com.unciv.logic.map.mapunit.MapUnit unit=new com.unciv.logic.map.mapunit.MapUnit();
+                com.unciv.models.ruleset.unit.BaseUnit base=new com.unciv.models.ruleset.unit.BaseUnit();
+                com.unciv.models.ruleset.unit.UnitType type=new com.unciv.models.ruleset.unit.UnitType();
+                type.setName("Melee"); rules.getUnitTypes().put("Melee",type);
+                base.setName("Warrior"); base.setUnitType("Melee"); base.setRuleset(rules);
+                rules.getUnits().put("Warrior",base); unit.setName("Warrior"); unit.setBaseUnit(base);
+                com.unciv.logic.GameInfo gi=new com.unciv.logic.GameInfo(); gi.setRuleset(rules); gi.setTileMap(m);
+                java.lang.reflect.Field globals=com.unciv.logic.GameInfo.class.getDeclaredField("combinedGlobalUniques");
+                globals.setAccessible(true); globals.set(gi,new com.unciv.models.ruleset.GlobalUniques());
+                com.unciv.logic.civilization.Civilization civ=new com.unciv.logic.civilization.Civilization();
+                civ.setGameInfo(gi); civ.setNation(new com.unciv.models.ruleset.nation.Nation()); gi.getCivilizations().add(civ);
+                unit.setCiv(civ); unit.setOwner("Rome");
+                m.get(-2,0).setMilitaryUnit(unit);
+            }
+            else {
+                com.unciv.logic.city.City city=new com.unciv.logic.city.City();
+                com.unciv.logic.GameInfo gi=new com.unciv.logic.GameInfo(); gi.setRuleset(rules); gi.setTileMap(m); m.setGameInfo(gi);
+                com.unciv.logic.civilization.Civilization civ=new com.unciv.logic.civilization.Civilization("Rome"); civ.setGameInfo(gi);
+                city.setCiv(civ);
+                m.get(-2,0).setOwningCity(city);
+            }
+            r=apply(m,"Sri Pada","Rock of Gibraltar");
+            check(r.map==null && r.report.get("attempts").get(0).getString("reason").startsWith("protected_tile_changed"),"recursive_conversion_"+occupant+"_collision_rejected");
+            check("Lakes".equals(m.get(-2,0).baseTerrain),"recursive_"+occupant+"_rollback");
+        }
+
+        // Unchanged permitted wonders remain valid even next to every class of start.
+        for(String allowed:Arrays.asList("Great Barrier Reef","Krakatoa","Cerro de Potosi")) {
+            m=map(null);
+            if(!allowed.equals("Cerro de Potosi"))
+                for(Tile tile:m.getValues()) tile.setBaseTerrain(rules.getTerrains().get("Ocean"));
+            NaturalWonderGenerator.Companion.placeNaturalWonder(rules.getTerrains().get(allowed),m.get(0,0));
+            if(allowed.equals("Great Barrier Reef"))
+                NaturalWonderGenerator.Companion.placeNaturalWonder(rules.getTerrains().get(allowed),m.get(1,0));
+            m.getStartingLocations().add(new TileMap.StartingLocation(new HexCoord(2,0),"Rome",TileMap.StartingLocation.Usage.Normal));
+            m.getStartingLocations().add(new TileMap.StartingLocation(new HexCoord(-1,0),"City State",TileMap.StartingLocation.Usage.Normal));
+            r=apply(m,null);
+            check(r.map!=null,"untouched_"+allowed+"_near_starts_allowed");
+            finalReport=DuelWonder.validateFinal(m,r.map,r.map,rules,forbidden);
+            check(finalReport.getBoolean("success"),"final_untouched_"+allowed+"_near_starts_allowed");
+        }
+
+        m=map("Mount Sinai");
+        r=apply(m,"Mount Sinai","Barringer Crater");
+        changed=r.map.clone(); changed.setTransients(rules,false);
+        changed.get(0,0).setTileResource(resource);
+        finalReport=DuelWonder.validateFinal(m,r.map,changed,rules,forbidden);
+        check(!finalReport.getBoolean("success") && finalReport.getString("reason").startsWith("final_wonder_tile_changed"),
+            "final_added_resource_on_replacement_rejected");
+        m=map("Cerro de Potosi"); r=apply(m,null);
+        changed=r.map.clone(); changed.setTransients(rules,false);
+        changed.get(0,0).baseTerrain="Desert"; changed.get(0,0).setTerrainTransients();
+        finalReport=DuelWonder.validateFinal(m,r.map,changed,rules,forbidden);
+        check(!finalReport.getBoolean("success") && finalReport.getString("reason").startsWith("final_wonder_tile_changed"),
+            "final_untouched_wonder_terrain_mutation_rejected");
 
         System.out.println("DUEL_WONDER_TESTS_OK checks="+checks);
         System.exit(0);

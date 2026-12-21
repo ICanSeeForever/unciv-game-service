@@ -28,6 +28,9 @@ def test_approved_mapping_and_order():
     assert tuple(policy.replacements) == SOURCE_ORDER
     assert policy.replacements["Mount Fuji"] == ("Grand Mesa", "Cerro de Potosi")
     assert policy.replacements["Sri Pada"][-1] == "Rock of Gibraltar"
+    assert "Krakatoa" not in policy.replacements and "Great Barrier Reef" not in policy.replacements
+    assert all("minimumStartDistance" not in v and "spacingHeightDivisor" not in v
+               for v in policy.candidates.values())
     assert all("Krakatoa" not in v and "Great Barrier Reef" not in v
                for v in policy.replacements.values())
 

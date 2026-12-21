@@ -21,8 +21,7 @@ SOURCE_ORDER = (
 _TARGET_NAMES = frozenset({"Old Faithful", "Grand Mesa", "Cerro de Potosi",
                            "Barringer Crater", "Rock of Gibraltar"})
 _CONSTRAINT_KEYS = frozenset({"occursOn", "turnsInto", "uniques", "ownFaith",
-                             "noResource", "minimumStartDistance", "groupSize",
-                             "spacingHeightDivisor"})
+                             "noResource", "groupSize"})
 _TERRAINS = frozenset({"Grassland", "Plains", "Tundra", "Desert", "Mountain"})
 
 
@@ -104,9 +103,9 @@ def load_policy(path: Path | str = POLICY_PATH) -> WonderPolicy:
                 or any(not isinstance(u, str) or not u.strip() for u in uniques)
                 or len(uniques) != len(set(uniques))):
             raise DuelWonderConfigurationError(f"Invalid native unique constraints for {name}")
-        # These generic native generator constraints are mandatory, not overrides.
+        # Structural and destructive-collision safeguards, not placement proximity.
         expected = {"turnsInto": "Mountain", "ownFaith": 0, "noResource": True,
-                    "minimumStartDistance": 6, "groupSize": [1, 1], "spacingHeightDivisor": 5}
+                    "groupSize": [1, 1]}
         for key, wanted in expected.items():
             actual = value[key]
             if type(actual) is not type(wanted) or actual != wanted:
