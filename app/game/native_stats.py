@@ -23,6 +23,7 @@ Any failure returns None so the caller can fall back to the pure-Python engine.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import gzip
 import time
@@ -360,15 +361,16 @@ def _kill_daemon() -> None:
     _daemon_q = None
 
 
-def _compute_via_daemon(save_file: Path) -> dict | None:
+def _compute_via_daemon(save_file: Path, on_core=None) -> dict | None:
     """Send a save path to the warm daemon and parse its STATS_JSON reply.
     Restarts the daemon once on failure. Caller holds _daemon_lock."""
-    for attempt in (1, 2):
+    for attempt in ((1,) if on_core else (1, 2)):
+        core = None
         if not _daemon_alive():
             if not _start_daemon():
                 return None
         try:
-            _daemon.stdin.write(f"{save_file}\n")
+            _daemon.stdin.write(("__STAGED__\t" if on_core else "") + f"{save_file}\n")
             _daemon.stdin.flush()
         except Exception:
             _kill_daemon()
@@ -382,6 +384,25 @@ def _compute_via_daemon(save_file: Path) -> dict | None:
                 logger.warning("native stats: daemon timed out/died (attempt %s)", attempt)
                 _kill_daemon()
                 break  # retry with a fresh daemon
+            if on_core and line.startswith("STATS_CORE="):
+                try:
+                    if core is not None:
+                        raise ValueError("Duplicate core packet")
+                    core = json.loads(line[len("STATS_CORE="):])
+                    on_core(copy.deepcopy(core))
+                except Exception:
+                    _kill_daemon()  # unread details must never become next request's reply
+                    raise
+                continue
+            if on_core and line.startswith("STATS_DETAILS="):
+                if core is None:
+                    _kill_daemon()
+                    return _ENGINE_ERROR
+                try:
+                    return compose_native(core, json.loads(line[len("STATS_DETAILS="):]))
+                except Exception:
+                    _kill_daemon()
+                    return _ENGINE_ERROR
             if line.startswith("STATS_JSON="):
                 try:
                     return json.loads(line[len("STATS_JSON="):])
@@ -434,7 +455,7 @@ def prewarm() -> None:
     threading.Thread(target=_run, name="native-stats-prewarm", daemon=True).start()
 
 
-def compute_income_native(save_string: str) -> dict | None:
+def compute_income_native(save_string: str, on_core=None) -> dict | None:
     from app.game.engines import variant_for_save, runtime
     from app.game.parser import decode_save
     try:
@@ -442,16 +463,16 @@ def compute_income_native(save_string: str) -> dict | None:
         if variant != _ENGINE_VARIANT:
             worker = runtime(variant)
             with worker._compute_lock:
-                return worker._compute_income_native(save_string)
+                return worker._compute_income_native(save_string, on_core)
     except Exception:
         logger.exception("native stats: engine selection failed (no fallback)")
         return None
     # Protect temporary save names and revision/cache state for non-replay callers.
     with _compute_lock:
-        return _compute_income_native(save_string)
+        return _compute_income_native(save_string, on_core)
 
 
-def _compute_income_native(save_string: str) -> dict | None:
+def _compute_income_native(save_string: str, on_core=None) -> dict | None:
     """Return {civName: {gold, science, culture, faith, happiness}} via the native
     engine, or None if unavailable/failed. `save_string` is the raw Unciv save
     (base64+gzip). Cached by save hash; warm daemon first, one-shot as fallback."""
@@ -475,15 +496,18 @@ def _compute_income_native(save_string: str) -> dict | None:
     cached = _cache.get(key)
     if cached is not None:
         _cache.move_to_end(key)
-        return json.loads(gzip.decompress(cached))
+        result = json.loads(gzip.decompress(cached))
+        if on_core:
+            on_core(project_native_core(result))
+        return result
     save_file = _ENGINE_DIR / f"_save_{key}.txt"
     try:
         save_file.write_text(save_string, encoding="utf-8")
         with _daemon_lock:
-            result = _compute_via_daemon(save_file)
+            result = _compute_via_daemon(save_file, on_core) if on_core else _compute_via_daemon(save_file)
         if result is _ENGINE_ERROR:
             return None  # engine responded but can't compute — don't retry via one-shot
-        if result is None:
+        if result is None and on_core is None:
             result = _compute_via_oneshot(save_file)
         if result is None:
             return None
@@ -498,3 +522,35 @@ def _compute_income_native(save_string: str) -> dict | None:
         return None
     finally:
         save_file.unlink(missing_ok=True)
+
+
+CITY_DEFERRED = ("productionCatalog", "specialistDetails", "greatPeople",
+                 "borderExpansion", "religionDetails")
+
+
+def project_native_core(full):
+    core = copy.deepcopy(full)
+    for name, civ in core.items():
+        if name.startswith("__"):
+            continue
+        for key in ("techTurns", "ranking"):
+            civ.pop(key, None)
+        for city in civ.get("cities", {}).values():
+            for key in CITY_DEFERRED:
+                city.pop(key, None)
+    return core
+
+
+def compose_native(core, details):
+    """Merge a packet from the same locked daemon request, not another native load."""
+    result = copy.deepcopy(core)
+    for name, civ in details.items():
+        if name not in result:
+            raise ValueError("Details civ missing from core")
+        for key, value in civ.items():
+            if key == "cities":
+                for pos, city in value.items():
+                    result[name]["cities"][pos].update(city)
+            else:
+                result[name][key] = value
+    return result

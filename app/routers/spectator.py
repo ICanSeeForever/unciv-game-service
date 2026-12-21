@@ -24,7 +24,7 @@ from app.config import settings
 from app.game.fetcher import get_save_dict, make_single_player
 from app.game.parser import decode_save, encode_save, save_identity
 from app.game.native_stats import compute_income_native
-from app.services.replay_artifacts import artifacts, io_lane, native_lane, engine_revision, file_digest, SCHEMA, Busy
+from app.services.replay_artifacts import staged_artifacts, artifacts, io_lane, native_lane, engine_revision, file_digest, SCHEMA, Busy
 
 router = APIRouter(prefix="/games", tags=["spectator"])
 
@@ -1130,7 +1130,7 @@ def _demographics_by_civ(save: dict) -> dict[str, dict[str, int]]:
 
 def _build_state(save: dict, game_id: str, *, expose_player_id: bool = False,
                  pid_fallback: dict | None = None, include_native: bool = True,
-                 personalize: bool = True) -> dict:
+                 personalize: bool = True, native_overlay=None) -> dict:
     """Denormalize a decoded save into the viewer's spectator-state shape.
 
     ``expose_player_id`` — добавить ``playerId`` (скрытый игровой userid) на каждую
@@ -1143,13 +1143,14 @@ def _build_state(save: dict, game_id: str, *, expose_player_id: bool = False,
     # (она ставит игре валидную скорость), ремапим недоступную скорость на ближайшую
     # валидную ТОЛЬКО для входа движка (на отдаваемые данные не влияет).
     save = copy.deepcopy(save)
-    native_save = copy.deepcopy(save) if include_native else save
+    needs_native = include_native and native_overlay is None
+    native_save = copy.deepcopy(save) if needs_native else save
     from app.game.engines import variant_for_save
-    if include_native and variant_for_save(native_save) == "official":
+    if needs_native and variant_for_save(native_save) == "official":
         _remap_speed_for_engine(native_save)
     # Encode the ORIGINAL save for the native engine (it reads/migrates its own boxed
     # format), then normalise boxed primitives in place for the Python denormalizers.
-    daemon_save_str = encode_save(native_save) if include_native else None
+    daemon_save_str = encode_save(native_save) if needs_native else None
     _unbox_save(save)
     tile_map = save.get("tileMap") or {}
     map_params = tile_map.get("mapParameters") or {}
@@ -1216,7 +1217,8 @@ def _build_state(save: dict, game_id: str, *, expose_player_id: bool = False,
     # If the engine is unavailable these fields are simply absent (no approximation).
     try:
         try:
-            income = compute_income_native(daemon_save_str) if include_native else None
+            income = (native_overlay if native_overlay is not None else
+                      compute_income_native(daemon_save_str)) if include_native else None
         except Exception:
             income = None
         # {(owner, "x,y"): {growth, starve, production, strength}} from the native
@@ -1408,7 +1410,7 @@ async def game_detail(name: str, request: Request, rotate: bool = Query(False)):
 
 
 async def _artifact_state(save, game_id, *, part="full", snapshot_id=None,
-                          expose=False, fallback=None):
+                          expose=False, fallback=None, artifact_revision=None):
     digest = await io_lane.run(save_identity, save)
     if snapshot_id and snapshot_id != digest:
         raise HTTPException(status_code=409, detail="Snapshot changed; reload scene")
@@ -1421,6 +1423,27 @@ async def _artifact_state(save, game_id, *, part="full", snapshot_id=None,
     if not save.get("gameId") and game_id:
         save = dict(save, gameId=game_id)
     revision = await io_lane.run(engine_revision, variant) if variant != "official" else await io_lane.run(engine_revision)
+    if artifact_revision and artifact_revision != revision:
+        raise HTTPException(status_code=409, detail="Engine revision changed; reload scene")
+    def build_staged(publish):
+        native_save = copy.deepcopy(save)
+        if variant == "official":
+            _remap_speed_for_engine(native_save)
+        def state_for(income, status):
+            if engine_revision(variant) != revision:
+                raise RuntimeError("Engine revision changed during preparation")
+            result = _build_state(save, "", personalize=False, native_overlay=income)
+            result.update(snapshotId=digest, artifactRevision=revision,
+                          detailsStatus=status)
+            if result["nativeStatus"] != "ready":
+                raise RuntimeError("Native overlay unavailable")
+            return result
+        def core_ready(income):
+            publish(state_for(income, "pending"))
+        income = compute_income_native(encode_save(native_save), on_core=core_ready)
+        if income is None:
+            raise RuntimeError("Native details unavailable")
+        return state_for(income, "ready")
     def build():
         result = _build_state(save, "", include_native=part == "full", personalize=False)
         result.update(snapshotId=digest, artifactRevision=revision)
@@ -1429,8 +1452,22 @@ async def _artifact_state(save, game_id, *, part="full", snapshot_id=None,
         if part == "full" and (engine_revision(variant) if variant != "official" else engine_revision()) != revision:
             result["nativeStatus"] = "unavailable"
         return result
-    state = await artifacts.get(f"{SCHEMA}:{digest}:{revision}:{part}", build,
-                                native_lane if part == "full" else io_lane)
+    if part in ("core", "details"):
+        try:
+            state = await staged_artifacts.get(f"{SCHEMA}:{digest}:{revision}", part, build_staged)
+        except RuntimeError as exc:
+            if isinstance(exc, Busy):
+                raise
+            raise HTTPException(status_code=503, detail="Replay native preparation failed",
+                                headers={"Retry-After": "2"}) from exc
+        # A legacy full cache hit is a complete details response.
+        if part == "details":
+            state["detailsStatus"] = "ready"
+    else:
+        state = await artifacts.get(f"{SCHEMA}:{digest}:{revision}:{part}", build,
+                                    native_lane if part == "full" else io_lane)
+    if part == "full":
+        state.pop("detailsStatus", None)  # legacy metadata remains producer-independent
     state["gameId"] = game_id
     def personalize():
         names = _player_id_to_name()
@@ -1452,8 +1489,9 @@ async def game_state(
     name: str, request: Request,
     turn: str = Query(...), snap: int | None = Query(None),
     rfile: str | None = Query(None),
-    part: Literal["scene", "full"] = Query("full"),
+    part: Literal["scene", "core", "details", "full"] = Query("full"),
     snapshotId: str | None = Query(None),
+    artifactRevision: str | None = Query(None),
     response: Response = None,
 ):
     started = time.monotonic()
@@ -1462,6 +1500,7 @@ async def game_state(
     # Plain defaults also support legacy internal Python callers/tests.
     part = part if isinstance(part, str) else "full"
     snapshotId = snapshotId if isinstance(snapshotId, str) else None
+    artifactRevision = artifactRevision if isinstance(artifactRevision, str) else None
     folder = _backup_folder(name)
     fallback = None
     try:
@@ -1493,7 +1532,7 @@ async def game_state(
                          if p.name.split("_", 1)[0] == turn), None)
             gid = f"{name}@{turn}"
         state = await _artifact_state(save, gid, part=part, snapshot_id=snapshotId,
-                                      expose=True, fallback=fallback)
+                                      expose=True, fallback=fallback, artifact_revision=artifactRevision)
     except (Busy, asyncio.TimeoutError):
         raise HTTPException(status_code=503, detail="Replay preparation busy", headers={"Retry-After": "2"})
     if response is not None:

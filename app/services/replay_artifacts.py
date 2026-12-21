@@ -252,3 +252,81 @@ class ArtifactCache:
 
 artifacts = ArtifactCache(settings.replay_cache_dir, settings.replay_cache_memory_bytes,
                           settings.replay_cache_disk_bytes)
+
+
+class StagedArtifacts:
+    """One bounded job, two readiness futures, no retained GameInfo/session.
+
+    Client cancellation only abandons its wait. The admitted worker drains details
+    and releases its lane; completed futures are removed. A failed details export
+    preserves the independently cached core and can be retried by a later request.
+    All storage uses ArtifactCache's existing byte quotas, revision keys and pruning.
+    """
+    def __init__(self, cache):
+        self.cache = cache
+        self.flights = {}
+
+    async def get(self, identity, part, build):
+        import copy
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + settings.replay_wait_seconds
+        keys = {p: hashlib.sha256(f"{identity}:{p}".encode()).hexdigest()
+                for p in ("core", "full")}
+        wanted = "core" if part == "core" else "full"
+        job = self.flights.get(identity)
+        if job is None or wanted == "core":
+            value = await asyncio.wait_for(io_lane.run(self.cache._read, keys[wanted]),
+                                           settings.replay_wait_seconds)
+            if value is not None:
+                return value
+            if wanted == "core":
+                value = await asyncio.wait_for(io_lane.run(self.cache._read, keys["full"]),
+                                               max(0, deadline - loop.time()))
+                if value is not None:
+                    value["detailsStatus"] = "ready"
+                    return value
+            job = self.flights.get(identity)
+        if job is None:
+            if len(self.flights) >= max(1, settings.replay_queue_size):
+                raise Busy("Replay staged queue is full")
+            core = loop.create_future()
+            # Retrieve failure even if all HTTP waiters disconnected.
+            core.add_done_callback(lambda f: None if f.cancelled() else f.exception())
+
+            def publish(value):
+                if value.get("nativeStatus") != "ready":
+                    raise RuntimeError("Native core unavailable")
+                self.cache._write(keys["core"], value)
+                def ready():
+                    if not core.done():
+                        core.set_result(value)
+                loop.call_soon_threadsafe(ready)
+
+            async def prepare():
+                try:
+                    value = await native_lane.run(build, publish)
+                    if value.get("nativeStatus") != "ready":
+                        raise RuntimeError("Native details unavailable")
+                    await io_lane.run(self.cache._write, keys["full"], value)
+                    return value
+                except BaseException as exc:
+                    if not core.done():
+                        core.set_exception(exc)
+                    raise
+                finally:
+                    if not core.done():
+                        core.set_exception(RuntimeError("Native core was not published"))
+            task = asyncio.create_task(prepare())
+            job = (core, task)
+            self.flights[identity] = job
+            def done(f):
+                self.flights.pop(identity, None)
+                if not f.cancelled():
+                    f.exception()
+            task.add_done_callback(done)
+        future = job[0] if wanted == "core" else job[1]
+        value = await asyncio.wait_for(asyncio.shield(future), max(0, deadline - loop.time()))
+        return await io_lane.run(copy.deepcopy, value)
+
+
+staged_artifacts = StagedArtifacts(artifacts)

@@ -41,7 +41,8 @@ import java.util.List;
  *
  * Protocol (line-based over a raw fd-1 stream so Unciv's buffered System.out wrapper
  * can't swallow it): "DAEMON_READY" once ready; then "STATS_JSON={...}" or
- * "STATS_ERROR=<msg>" per input line; a blank line / "__QUIT__" shuts it down.
+ * "STATS_ERROR=<msg>" per input line. "__STAGED__\t<path>" emits STATS_CORE then
+ * STATS_DETAILS from one GameInfo, or STATS_ERROR; a blank line / "__QUIT__" shuts it down.
  */
 public class StatDaemon {
     private static List<String> strategicResources = null;  // ruleset is loaded once
@@ -71,14 +72,24 @@ public class StatDaemon {
             path = path.trim();
             if (path.isEmpty() || path.equals("__QUIT__")) break;
             try {
-                String save = new String(Files.readAllBytes(Paths.get(path)), StandardCharsets.UTF_8);
-                GameInfo gi = UncivFiles.Companion.gameInfoFromString(save);
-                out.println(dump(gi));
+                exportSnapshot(path, out);
             } catch (Throwable t) {
                 out.println("STATS_ERROR=" + String.valueOf(t.getMessage()).replace("\n", " "));
             }
         }
         System.exit(0);
+    }
+
+    /** This frame (and its single GameInfo) dies before stdin waits again. */
+    private static void exportSnapshot(String path, PrintStream out) throws Exception {
+        boolean staged = path.startsWith("__STAGED__\t");
+        if (staged) path = path.substring("__STAGED__\t".length());
+        String save = new String(Files.readAllBytes(Paths.get(path)), StandardCharsets.UTF_8);
+        GameInfo gi = UncivFiles.Companion.gameInfoFromString(save);
+        if (staged) {
+            out.println(dump(gi, true).replaceFirst("STATS_JSON=", "STATS_CORE="));
+            out.println(dumpDetails(gi));
+        } else out.println(dump(gi, false));
     }
 
     /** Native sight after gameInfoFromString initializes all unit/civ transients.
@@ -144,7 +155,7 @@ public class StatDaemon {
         sb.append("}");
     }
 
-    private static String dump(GameInfo gi) {
+    private static String dump(GameInfo gi, boolean core) {
         List<String> strategic = getStrategicResources(gi);
         StringBuilder sb = new StringBuilder("STATS_JSON={");
         boolean first = true;
@@ -185,10 +196,11 @@ public class StatDaemon {
                 for (City c : civ.getCities()) {
                     if (!cf) sb.append(",");
                     cf = false;
-                    appendCity(sb, c);
+                    appendCity(sb, c, core);
                 }
                 sb.append("},");
 
+                if (!core) {
                 // Turns to research each not-yet-researched tech (native turnsToTech,
                 // which accounts for already-accumulated research + cost modifiers).
                 sb.append("\"techTurns\":{");
@@ -202,6 +214,7 @@ public class StatDaemon {
                 }
                 sb.append("},");
 
+                }
                 // Owner era (drives era-variant improvement/city/embark textures).
                 sb.append("\"era\":\"").append(esc(civ.getEra().getName())).append("\",");
 
@@ -209,7 +222,9 @@ public class StatDaemon {
                 // flag (defeated civs show at the bottom with no value), and major flag
                 // (the rankings screen lists only major civs, not city-states).
                 sb.append("\"major\":").append(civ.isMajorCiv()).append(",");
-                sb.append("\"alive\":").append(!civ.isDefeated()).append(",");
+                sb.append("\"alive\":").append(!civ.isDefeated());
+                if (!core) {
+                sb.append(",");
                 sb.append("\"ranking\":{");
                 boolean rkf = true;
                 for (String rt : RANKING_TYPES) {
@@ -222,7 +237,9 @@ public class StatDaemon {
                     } catch (Throwable e) { rv = 0; }
                     sb.append("\"").append(rt).append("\":").append(rv);
                 }
-                sb.append("}}");
+                sb.append("}");
+                }
+                sb.append("}");
             } catch (Throwable t) {
                 // Leave this civ out; the caller falls back for it.
             }
@@ -289,7 +306,53 @@ public class StatDaemon {
         return sb.toString();
     }
 
-    private static void appendCity(StringBuilder sb, City c) {
+    private static String dumpDetails(GameInfo gi) {
+        StringBuilder sb = new StringBuilder("STATS_DETAILS={");
+        boolean first = true;
+        for (Civilization civ : gi.getCivilizations()) {
+            if (civ.isBarbarian() || civ.isSpectator()) continue;
+            if (!first) sb.append(",");
+            first = false;
+            sb.append("\"").append(esc(civ.getCivName())).append("\":{\"cities\":{");
+            boolean cf = true;
+            for (City c : civ.getCities()) {
+                if (!cf) sb.append(",");
+                cf = false;
+                sb.append("\"").append(Math.round(c.getLocation().getX())).append(",")
+                  .append(Math.round(c.getLocation().getY())).append("\":{");
+                sb.append("\"productionCatalog\":").append(productionCatalog(c));
+                sb.append(",\"specialistDetails\":").append(specialistDetails(c));
+                sb.append(",\"greatPeople\":").append(greatPeople(c));
+                sb.append(",\"borderExpansion\":").append(borderExpansion(c));
+                sb.append(",\"religionDetails\":").append(religionDetails(c));
+                sb.append("}");
+            }
+            sb.append("},\"techTurns\":{");
+            boolean tf = true;
+            for (String tech : gi.getRuleset().getTechnologies().keySet()) {
+                if (civ.getTech().isResearched(tech)) continue;
+                if (!tf) sb.append(",");
+                tf = false;
+                sb.append("\"").append(esc(tech)).append("\":")
+                  .append(parseTurns(civ.getTech().turnsToTech(tech)));
+            }
+            sb.append("},\"ranking\":{");
+            boolean rf = true;
+            for (String rt : RANKING_TYPES) {
+                if (!rf) sb.append(",");
+                rf = false;
+                int rv;
+                try { rv = civ.getStatForRanking(
+                    com.unciv.ui.screens.victoryscreen.RankingType.valueOf(rt)); }
+                catch (Throwable e) { rv = 0; }
+                sb.append("\"").append(rt).append("\":").append(rv);
+            }
+            sb.append("}}");
+        }
+        return sb.append("}").toString();
+    }
+
+    private static void appendCity(StringBuilder sb, City c, boolean core) {
         int x = Math.round(c.getLocation().getX());
         int y = Math.round(c.getLocation().getY());
         Integer grow = c.getPopulation().getNumTurnsToNewPopulation();
@@ -321,11 +384,13 @@ public class StatDaemon {
           .append("\"maxHealth\":").append(maxHealth)
           .append(",\"id\":\"").append(esc(c.getId())).append("\"");
         appendCityScreen(sb, c);
+        if (!core) {
         sb.append(",\"productionCatalog\":").append(productionCatalog(c));
         sb.append(",\"specialistDetails\":").append(specialistDetails(c));
         sb.append(",\"greatPeople\":").append(greatPeople(c));
         sb.append(",\"borderExpansion\":").append(borderExpansion(c));
         sb.append(",\"religionDetails\":").append(religionDetails(c));
+        }
         try { sb.append(",\"religion\":").append(jsonString(c.getReligion().getMajorityReligionName())); }
         catch (Throwable unavailable) { sb.append(",\"religion\":null"); }
         sb.append("}");
