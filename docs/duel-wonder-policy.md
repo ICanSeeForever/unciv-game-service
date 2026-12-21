@@ -1,0 +1,5 @@
+
+## Successful-map receipt
+The private `successful_map_summary` event is emitted only after final publication and engine provenance succeed. It compares original and final native maps of the successful attempt, never candidate/restarted-attempt logs. Receipt identity contains game ID and exact final save SHA256; duplicate callbacks are ignored. `replacement_status` is `changed`, `none`, or `unavailable`: unavailable evidence must never claim no replacements. Core persists this event privately and the web admin log displays it separately only for the completed current game. No ordinary task response, SSE, public log or player message carries this receipt.
+
+Replay wrappers support current native `Building.getType()` and legacy `isWonder()/isNationalWonder()` APIs, using native classification rather than name heuristics. Opt-in `REPLAY_TEST_JARS` tests exercise both exact engines with isolated generated saves, built cities, catalog and staged core/details packets. Unsupported native types fail rather than inventing classification.

@@ -612,14 +612,41 @@ public class StatDaemon {
             if (!first) sb.append(",");
             first = false;
             sb.append("{\"name\":\"").append(esc(name)).append("\",\"isWonder\":")
-              .append(b == null ? "null" : Boolean.toString(b.isWonder()))
+              .append(b == null ? "null" : Boolean.toString(buildingKind(b).equals("wonder")))
               .append(",\"isNationalWonder\":")
-              .append(b == null ? "null" : Boolean.toString(b.isNationalWonder()))
+              .append(b == null ? "null" : Boolean.toString(buildingKind(b).equals("nationalWonder")))
               .append(",\"isCapital\":")
               .append(b == null ? "null" : Boolean.toString(b.getUniques().contains("Indicates the capital city")))
               .append("}");
         }
         sb.append("]");
+    }
+
+    /** Exact native classification across legacy boolean and current enum APIs.
+     * Never infer wonders from names/uniques or silently classify unknown API as
+     * ordinary buildings. A new unsupported engine remains unavailable.
+     */
+    static String buildingKind(Building building) {
+        try {
+            try {
+                Object type = building.getClass().getMethod("getType").invoke(building);
+                if (!(type instanceof Enum<?>))
+                    throw new IllegalStateException("Unsupported native building type");
+                switch (((Enum<?>) type).name()) {
+                    case "Wonder": return "wonder";
+                    case "NationalWonder": return "nationalWonder";
+                    case "Building":
+                    case "InternationalProject": return "building";
+                    default: throw new IllegalStateException("Unsupported native building type");
+                }
+            } catch (NoSuchMethodException legacy) {
+                boolean wonder = (Boolean) building.getClass().getMethod("isWonder").invoke(building);
+                boolean national = (Boolean) building.getClass().getMethod("isNationalWonder").invoke(building);
+                return wonder ? "wonder" : national ? "nationalWonder" : "building";
+            }
+        } catch (ReflectiveOperationException error) {
+            throw new IllegalStateException("Native building classification unavailable", error);
+        }
     }
 
     /** Native city-screen selection list, not the entire ruleset or a simulated queue.
@@ -643,7 +670,7 @@ public class StatDaemon {
                 String kind = perpetual ? "project" : "unit";
                 if (entry instanceof Building) {
                     Building b = (Building) entry;
-                    kind = b.isWonder() ? "wonder" : b.isNationalWonder() ? "nationalWonder" : "building";
+                    kind = buildingKind(b);
                 }
                 Integer cost = null, turns = null;
                 Boolean buildable = null;

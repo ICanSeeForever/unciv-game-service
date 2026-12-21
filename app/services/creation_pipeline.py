@@ -14,6 +14,7 @@ from app.services.map_checker import check_map
 from app.services.task_manager import TaskStatus, update_task
 from app.services.creation_transport import staging_engine, publish_staged
 from app.services.creation_publish import CreationPublishError
+from app.services.creation_summary import successful_map_summary
 
 
 def policy_enabled(body) -> bool:
@@ -87,6 +88,7 @@ async def run_duel_creation(task, body, launcher, max_attempts: int) -> None:
                 try:
                     session = await _step(task, generator.stage(config, seed=seed))
                     drain()
+                    original = deepcopy(session.checker_save)
                     if not body.nochecks:
                         checked = check_map(session.checker_save,
                                             legacy_duel_wonder_ban=False, **thresholds)
@@ -126,6 +128,8 @@ async def run_duel_creation(task, body, launcher, max_attempts: int) -> None:
                     game_id = await _step(task, publish_staged(
                         launcher, str(generator.root / "engine.jar"), config, final), timeout=300)
                     record_engine(game_id, body.engine_variant)
+                    successful_map_summary(task, original=original, final=final,
+                                           game_id=game_id, seed=seed)
                     await update_task(task, status=TaskStatus.done,
                                       result={"game_id": game_id})
                     return
