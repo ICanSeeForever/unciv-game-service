@@ -4,6 +4,8 @@ from app.config import settings
 import secrets
 import asyncio
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+from app.services.publication_receipt import publication_receipt
 
 from app.services.task_manager import TaskStatus, get_task, list_tasks, update_task
 
@@ -59,6 +61,28 @@ async def task_admin_log(task_id: str, api_key: str | None = Security(_scheme)):
         except (asyncio.TimeoutError, asyncio.CancelledError):
             pass
     return JSONResponse({"task_id": task.id, "admin_log": task.admin_log},
+                        headers={"Cache-Control": "private, no-store", "Vary": "X-API-Key"})
+
+
+class PublicationReceiptRequest(BaseModel):
+    # Bare filenames only: this endpoint must not permit local path traversal.
+    game_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
+    host: str | None = Field(default=None, min_length=1)
+
+
+@router.post("/{task_id}/publication-receipt", include_in_schema=False)
+async def task_publication_receipt(
+    task_id: str, body: PublicationReceiptRequest,
+    api_key: str | None = Security(_scheme),
+):
+    # Fail closed even when authentication of legacy routes is disabled.
+    if not settings.api_key or not api_key or not secrets.compare_digest(api_key, settings.api_key):
+        raise HTTPException(status_code=401, detail="Invalid or missing API key")
+    task = await get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    receipt = await publication_receipt(task, game_id=body.game_id, host=body.host)
+    return JSONResponse({"task_id": task.id, "receipt": receipt},
                         headers={"Cache-Control": "private, no-store", "Vary": "X-API-Key"})
 
 

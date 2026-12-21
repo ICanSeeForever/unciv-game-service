@@ -32,6 +32,7 @@ class Task:
     error_en: str | None = None
     # Private creation audit: deliberately excluded from ordinary task serializers.
     admin_log: list[dict] = field(default_factory=list)
+    publication_evidence: Any = field(default=None, repr=False, compare=False)
     worker: asyncio.Task | None = field(default=None, repr=False, compare=False)
 
     def add_admin_event(self, event: dict) -> None:

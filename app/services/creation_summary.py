@@ -77,3 +77,5 @@ def successful_map_summary(task, *, original: dict, final, game_id: str, seed: i
         'game_id': game_id, 'snapshot_sha256': snapshot, 'seed': seed,
         'replacement_status': state, 'replacements': replacements,
     })
+    from app.services.publication_receipt import remember_publication_evidence
+    remember_publication_evidence(task, final=final, receipt=task.admin_log[-1])

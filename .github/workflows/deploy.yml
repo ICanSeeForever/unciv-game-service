@@ -21,6 +21,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test game and private publication regressions
+        run: |
+          python3 -m pip install -r requirements.txt pytest pytest-asyncio pytest-subtests
+          python3 -m pytest -q tests
       - name: Test release safety
         run: python3 -m unittest discover -s scripts -p test_deploy_release.py -v
       - name: Archive exact triggering commit
